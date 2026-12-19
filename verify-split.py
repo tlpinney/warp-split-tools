@@ -4,6 +4,7 @@
 from pathlib import Path
 import tempfile
 import sys
+import re
 import subprocess as sp
 
 here = Path(__file__).resolve().parent
@@ -57,12 +58,80 @@ void launch(Param a) {
         print(call("--replay", new))
         if (new / ".sp/pass1.p0.csv").exists():
             raise RuntimeError("Unexpected second compilation")
+        call(*opts, "--slot", tmp / "missing", "--overlap-front-end", expected=False)
+        fast = [*opts, "--previous", base, "--overlap-front-end"]
+        same = tmp / "same"
+        out = call(*fast, "--slot", same)
+        print(out)
+        if "Overlapped inventory verified" not in out or (same / ".sp/discarded").exists():
+            raise RuntimeError("Body change should keep the same owners")
+        print(call("--replay", same))
+        for i in range(3):
+            for suf in ("inc", "syms", "gl"):
+                if not i and suf == "gl":
+                    continue
+                name = f".sp/part{i}.{suf}" if suf != "gl" else f".sp/p{i}.gl"
+                if (same / name).read_bytes() != (new / name).read_bytes():
+                    raise RuntimeError("Different generated files: " + name)
+        if (same / ".sp-pin").read_bytes() != (new / ".sp-pin").read_bytes():
+            raise RuntimeError("Different pin set")
+
+        def instructions(root):
+            text = sp.check_output(["cuobjdump", "-sass", str(root / "cf-af3-sp")], text=True)
+            result = {}
+            for part in text.split("Function : ")[1:]:
+                name = part.splitlines()[0].strip()
+                body = re.findall(r"/\* 0x([0-9a-f]{16}) \*/", part)
+                if not body or len(body) % 2 or name in result:
+                    raise RuntimeError("Bad instruction sequence for " + name)
+                result[name] = tuple(body)
+            if len(result) != 12:
+                raise RuntimeError("Expected 12 CUDA functions")
+            return result
+
+        candidate = instructions(same)
+        if candidate != instructions(new) or candidate == instructions(base):
+            raise RuntimeError("Edited code did not match across the two build methods")
+        print(
+            "All 12 changed device functions checked against the conventional split.",
+            sum(candidate[k] != v for k, v in instructions(base).items()),
+            "bodies differ from the original build.",
+        )
+        changed = tmp / "new-kernel"
+        (p / "af3.cu").write_text(code.replace("}\nint main()", " demo<12><<<1,32>>>(a);\n}\nint main()"))
+        out = call(*fast, "--slot", changed)
+        print(out)
+        if "Assignment changed" not in out or not (changed / ".sp/discarded").is_dir():
+            raise RuntimeError("Need to discard stale assignment")
+        if "13 template declarations" not in call("--replay", changed):
+            raise RuntimeError("New specialization was skipped")
+
+        def extra_global(c):
+            return code.replace("C==3", f"C==3 || C=={c}")
+
+        (p / "af3.cu").write_text(extra_global(8))
+        extra = tmp / "same-name"
+        out = call(*fast, "--slot", extra)
+        print(out)
+        if "Overlapped inventory verified" not in out or "Repeating with" not in out:
+            raise RuntimeError("Expected the final global-reference scan to require a second pass")
+        if "demoILi8E" not in (extra / ".sp-pin").read_text():
+            raise RuntimeError("Missing new device-global pin")
+        print(call("--replay", extra))
+        (p / "af3.cu").write_text("this input should fail compilation\n" + code)
+        invalid = tmp / "invalid"
+        call(*fast, "--slot", invalid, expected=False)
+        if (invalid / "cf-af3-sp").exists():
+            raise RuntimeError("Invalid source linked")
+        (p / "af3.cu").write_text(code)
         host.write_text("int different(int i){return i;}\n")
         call(*opts, "--slot", tmp / "changed", "--previous", base, expected=False)
         other = new / ".sp/part1.inc"
         other.write_text(other.read_text() + "//changed\n")
         call("--replay", new, expected=False)
-        print("Split, seed, host-input check, assignment replay and failure cases passed.")
+        print(
+            "Split, seeded build, overlapped build, assignment change, global change, invalid source, host-input check, replay and failure cases passed."
+        )
 
 
 if __name__ == "__main__":

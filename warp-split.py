@@ -15,6 +15,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import threading
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -199,7 +200,53 @@ def scan(folder, i):
     return refs & pins["names"](folder / f"part{i}.syms")
 
 
-def split_build(src, root, previous, n):
+def checked_overlap(work, flags, folder, previous, n, compile_part):
+    """Compile with the old assignments while independently producing new ones."""
+    old = previous / ".sp" / "stub.c"
+    stub = folder / "stub.c"
+    keep = pins["names"](previous / ".sp-pin")
+    assign(old, folder, n, keep)
+    stop = threading.Event()
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=n + 2) as pool:
+        front = pool.submit(frontend, work, flags, folder)
+        parts = [pool.submit(compile_part, i, stop) for i in range(n + 1)]
+        try:
+            front.result()
+            current = pins["preflight"](previous, stub, True)
+            with tempfile.TemporaryDirectory(dir=folder, prefix="validate-") as path:
+                expected = Path(path)
+                assign(stub, expected, n, current)
+                same = pins["registered"](old) == pins["registered"](stub)
+                for i in range(n + 1):
+                    for suffix in ("inc", "syms"):
+                        name = f"part{i}.{suffix}"
+                        if (expected / name).read_bytes() != (folder / name).read_bytes():
+                            same = False
+            elapsed = time.monotonic() - started
+            if same:
+                print(
+                    f"Overlapped inventory verified after {elapsed:.1f} s, {2 * (n + 1)} files match",
+                    flush=True,
+                )
+                for part in parts:
+                    part.result()
+                return current, True
+            print(f"Assignment changed after {elapsed:.1f} s, discarding provisional objects", flush=True)
+        finally:
+            stop.set()
+    # Workers have exited. Move only files from this fresh invocation out of the link directory.
+    retired = folder / "discarded"
+    retired.mkdir()
+    for i in range(n + 1):
+        for suffix in ("raw.o", "log", "csv"):
+            old_file = folder / f"p{i}.{suffix}"
+            if old_file.exists():
+                old_file.rename(retired / old_file.name)
+    return current, False
+
+
+def split_build(src, root, previous, n, overlap=False):
     nvcc = shutil.which("nvcc")
     ensure(
         nvcc and shutil.which("cuobjdump") and shutil.which("objcopy"),
@@ -234,15 +281,12 @@ def split_build(src, root, previous, n):
     work = root / "af3"
     folder = root / ".sp"
     folder.mkdir()
-    frontend(work, flags, folder)
-    print(f"Front end {time.monotonic() - start:.1f} s", flush=True)
-    keep = pins["preflight"](previous, folder / "stub.c", True) if previous else set()
     wrapper = folder / "af3_sp.cu"
     wrapper.write_text(f'#include "{root}/af3/src/af3.cu"\n#include SP_LIST\n')
     pair = folder / "fp8pair.o"
     ids = range(n + 1)
 
-    def compile_part(i):
+    def compile_part(i, stop=None):
         inc = folder / f"part{i}.inc"
         cmd = [
             *flags,
@@ -255,20 +299,47 @@ def split_build(src, root, previous, n):
             "-o",
             str(folder / f"p{i}.raw.o"),
         ]
-        run(cmd, work, folder / f"p{i}.log")
+        log = folder / f"p{i}.log"
+        if stop is None:
+            run(cmd, work, log)
+        else:
+            if stop.is_set():
+                return
+            with compiler(cmd, work, log) as proc:
+                while proc.poll() is None:
+                    if stop.wait(0.1):
+                        return
+                ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
         print("Compiled part", i, flush=True)
+
+    def build_extra():
+        run([*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log")
+
+    # Start the independent auxiliary compilation with the first CUDA parts.
+    aux = ThreadPoolExecutor(1)
+    extra = aux.submit(build_extra)
+    try:
+        ready = False
+        if overlap:
+            ensure(previous is not None, "Overlap needs a previous complete split")
+            keep, ready = checked_overlap(work, flags, folder, previous, n, compile_part)
+        else:
+            frontend(work, flags, folder)
+            print(f"Front end {time.monotonic() - start:.1f} s", flush=True)
+            keep = pins["preflight"](previous, folder / "stub.c", True) if previous else set()
+    finally:
+        aux.shutdown(wait=True)
+    extra.result()
 
     for attempt in range(1, 4):
         (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
-        assign(folder / "stub.c", folder, n, keep)
+        if not ready:
+            assign(folder / "stub.c", folder, n, keep)
         pins["audit"](root, "front")
         with ThreadPoolExecutor(max_workers=n + 2) as pool:
-            if attempt == 1:
-                extra = pool.submit(
-                    run, [*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log"
-                )
-            list(pool.map(compile_part, ids))
-            extra.result()
+            if not ready:
+                list(pool.map(compile_part, ids))
+            ready = False
             results = list(pool.map(lambda i: scan(folder, i), range(1, n + 1)))
         new = set().union(*results)
         (folder / "newpin").write_text("".join(k + "\n" for k in sorted(new)))
@@ -317,7 +388,14 @@ def main():
     parser.add_argument("--slot", type=Path, help="New directory for all build artifacts")
     parser.add_argument("--previous", type=Path, help="Previously checked split on this host")
     parser.add_argument("--parts", type=int, default=10, help="Number of side compilations in parallel")
+    parser.add_argument(
+        "--overlap-front-end",
+        action="store_true",
+        help="Compile using a previous assignment while regenerating and comparing every assignment file",
+    )
     args = parser.parse_args()
+    if args.overlap_front_end and not args.previous:
+        parser.error("--overlap-front-end requires --previous")
     if args.replay:
         if args.src or args.slot or args.previous:
             parser.error("--replay is a separate read-only check")
@@ -327,7 +405,7 @@ def main():
         parser.error("Use --src and --slot, with 1 to 64 parts")
     root = args.slot.parent.resolve(strict=True) / args.slot.name
     prev = args.previous.resolve(strict=True) if args.previous else None
-    split_build(args.src, root, prev, args.parts)
+    split_build(args.src, root, prev, args.parts, args.overlap_front_end)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,20 @@ python3 -B warp-pins.py "$work/next" --stage final
 
 Use a previous split from the same host, toolchain and branch. This path copies a trusted host object, checks the source inventory, carries over the previous pin decisions and conservatively assigns new names to the main unit. It repeats the scan in case an existing kernel now uses device state. Start a fresh split after a toolchain or feature change, a source file addition or removal, or an edit outside `af3/src`.
 
+## Start the next build while CUDA lists kernels
+
+For an edit that should preserve the kernel declarations, add `--overlap-front-end` to a fresh build. Keep the same number of parts as the previous verified split.
+
+```bash
+python3 -B warp-split.py --src "$edited" --previous "$work/first" \
+  --slot "$work/overlap" --parts 10 --overlap-front-end
+python3 -B warp-split.py --replay "$work/overlap"
+```
+
+All compiler jobs start from the last assignment. The new front end runs concurrently. It checks the registration set and all regenerated declaration and symbol files against those provisional assignments. A change discards the provisional work and starts the affected build again. All final checks still run. The ordinary sequential start remains available for changes that introduce new kernel templates.
+
+The front end stops its own compiler subprocess once the generated files stabilize. A termination message in `.sp/fe.log` is expected after a successful inventory. The temporary registration file can end within a record. The inventory reads complete records and the final scan checks the generated objects. Check the build exit code, logs, executable and expected kernel list separately. Verify that every supported input reaches the intended implementation.
+
 ## Check an isolated kernel
 
 ```bash
@@ -80,7 +94,7 @@ Use a complete candidate build for reported timing, with a matching baseline, in
 
 The WARP C141 development build on the 16-thread host used the team's original shell driver and took 372 seconds, including the front end, ten worker parts, the main part, checks and link. The three separate test builds of body edits made against its predecessor took 6.26, 4.14 and 4.10 seconds with dispatch and symbol checks. The C141 result used the full build. The quick compiler generated the same instruction bytes for the edited kernel. The other 2,763 distinct device functions retained their previous instruction bytes. These timings depend on this source and hardware.
 
-I verified this Python driver by regenerating all 22 partition files byte for byte from each of the C141 and C142 full splits, and by running the supplied compiler test on a 12-kernel synthetic project with CUDA 13.0.88. The full WARP measurements here used the original shell driver. End-to-end timing and output equivalence for a full model built through this portable wrapper or another branch remain unverified.
+I verified this Python driver by regenerating all 22 partition files byte for byte from each of the C141 and C142 full splits, and by running the supplied compiler test on a 12-kernel synthetic project with CUDA 13.0.88. On [WARP C143](https://github.com/sokrypton/colabfold-cuda/commit/9d727d74b44d99200016e4b0cdd7f46650c1ef82) the optional concurrent start produced a complete executable in 320 seconds. C142 took 381 seconds with a sequential start. The earlier and later builds used different revisions. The 61-second reduction is one observation. The concurrent inventory took 103 seconds and matched all 22 assignments. The resulting device instructions in all eight edited attention kernels matched the isolated tests. A 28-case OpenBind-0 sweep ran with this executable on H100 SXM. 532 of 532 retained files matched C142 after normalizing output names. This test covers WARP on one host. Other branches remain unverified.
 
 You can check the compiler, split and pinning logic locally with `python3 -B verify-split.py`. It compiles and links a tiny synthetic CUDA program in a temporary directory, tests pin reuse, checks expected rejections and never launches a generated executable.
 
