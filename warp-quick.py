@@ -377,6 +377,75 @@ def block(s, st, end="\n};"):
     return s[a : s.index(end, a) + len(end)] + "\n"
 
 
+def flash8_addition(s):
+    """Recognize the optional 512-thread 4x3 kernel between the 4x4 body and its selector."""
+    k = "streamRows8_4x3bsK"
+    if k + "(" not in s:
+        return s, "", "", []
+    begin = span(s, "streamRows8_4x4K")[2]
+    end = s.index("template <int LAST>\ninline void streamRows8_4x4(", begin)
+    a, d, z = span(s, k)
+    require(begin < a < d < z < end, "Unknown 8-bit 4x3 placement")
+    guard = ""
+    if "#if LF_FL90 && AF3_BS83" in s[d:z]:
+        flag = r"(?m)^#ifndef AF3_BS83\n#define AF3_BS83 1[ \t]*(?://[^\n]*)?\n#endif\n"
+        got = re.findall(flag, s[begin:a])
+        require(len(got) == 1, "Missing default for AF3_BS83")
+        guard = got[0]
+    extra = s[begin:a].replace(guard, "") if guard else s[begin:a]
+    require(not re.sub(r"(?m)//[^\n]*", "", extra + s[z:end]).strip(), "Unexpected 4x3 helpers")
+    require(not re.search(r"(?m)^[ \t]*#[ \t]*(?:define|undef|include|line)\b", s[a:z]), "Unexpected directives in 4x3")
+    stripped = s[:begin] + "\n\n" + s[end:]
+    selector = block(stripped, "template <int LAST>\ninline void streamRows8_4x4(", "\n}")
+    require("AF3_BS83" not in stripped.replace(selector, ""), "BS83 switch used outside flash8")
+    require(k + "<" in selector and "__launch_bounds__(512, 1)" in s[a:d], "Missing BS83 entry")
+    require(bool(guard) == ("#if AF3_BS83" in selector), "Inconsistent BS83 default")
+    require(re.search(r"auto kernel = streamRows8_4x3bsK<[^;\n]+>;\s+static LF_TLS bool ready = false;[^\n]*\n[^\n]*\n\s*trunkPdlLaunch<3>\(kernel, [^\n;]*?, dim3\(512\), \w+, ps\);", selector),
+            "Check BS83 thread count")
+    return stripped, guard + s[a:d].rstrip() + ";\n", guard, [k]
+
+
+def flash_body_switches(s, k):
+    """Retain the C146 feature defaults outside the sliced 4x4 body. Never invent a default."""
+    if k == "streamRows8_4x3bsK":
+        return flash8_addition(s)[2]
+    if k != "streamRows8_4x4K":
+        return ""
+    body = kernel(s, k)
+    prefix = s[:span(s, k)[0]]
+    out = ""
+    for key in ("AF3_BS8", "AF3_PREB_NEXT"):
+        if not re.search(r"\b" + key + r"\b", body):
+            continue
+        definitions = re.findall(r"(?m)^[ \t]*#[ \t]*(?:define|undef)[ \t]+" + key + r"\b.*", prefix)
+        if not definitions:
+            continue
+        guard = r"(?m)^#ifndef " + key + r"\n#define " + key + r"[ \t]+[01][ \t]*(?://[^\n]*)?\n#endif\n"
+        matches = re.findall(guard, prefix)
+        require(len(matches) == len(definitions) == 1, "Unknown feature guard for " + key)
+        out += matches[0]
+    return out
+
+
+def flash_device_block(s):
+    """Keep inner feature switches in the flash helper section."""
+    start = s.index("#define FL90_DEVI")
+    directives = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|endif)\b", re.M)
+    depth = 0
+    for directive in directives.finditer(s, start):
+        op = directive[1]
+        if op != "endif" and not depth:
+            require(
+                re.match(r"#[ \t]*if[ \t]+LF_FL90\b", s[directive.start():].lstrip()),
+                "Unexpected flash helper guard",
+            )
+        depth += -1 if op == "endif" else 1
+        require(depth >= 0, "Unmatched endif in flash helpers")
+        if depth == 0:
+            return s[start:directive.end()] + "\n"
+    raise ValueError("Missing end of flash helper guard")
+
+
 def pre(files):
     f = get(files, "flash90")
     c = get(files, "common")
@@ -466,13 +535,13 @@ def heads(files, n, s, k):
         + block(f, "constexpr int BQ", "\n" + f.split("constexpr int BQ")[1].splitlines()[1])
         + block(f, "struct GateOut {")
         + block(f, "struct Params {")
-        + block(f, "#define FL90_DEVI", "#endif")
+        + flash_device_block(f)
     )
     if n == "flash90":
         if k == "flash90K":
             x = f.rindex("\ntemplate", 0, f.index("struct RBLay {")) + 1
             h += f[x : span(f, k)[0]]
-        return h
+        return h + flash_body_switches(f, k)
     if n == "tok90":
         t = s[s.index("namespace tk90 {") : s.index("inline CUtensorMapL2promotion tokL2pEnum")]
         t = re.sub(r"(?m)^inline LF_TLS .*", "", t)
@@ -672,6 +741,12 @@ def affn_header(files, n, s, k):
         + h
         + s[x : s.index("__global__ void packAtomQkv4WK", x)]
         + (block(s, "struct " + extra + " {") if extra else "")
+        + (
+            block(s, "template <int SD>\n__device__ __forceinline__ void mmaQ128(", "\n}")
+            + block(s, "__device__ __forceinline__ uint64_t desc64q(", "\n}")
+            + block(s, "__device__ __forceinline__ uint32_t pack2q(", "\n}")
+            if extra and "void mmaQ128(" in s else ""
+        )
     )
 
 
@@ -694,17 +769,200 @@ def grid_headers(files, n, s, k):
         + block(get(files, "flash"), "constexpr float LOG2E", ";")
         + "#include <cuda/annotated_ptr>\n"
     )
+    if n in ("goutggin90", "tout90") and "kvRndConst<" in s:
+        h += block(get(files, "common"), "template <int T>\n__device__ __forceinline__ uint32_t kvRndConst(", "\n}")
     h += section(tr, "namespace tr90 {", "#if LF_TR90") + cond(tr, "#if LF_TR90") + "}\n"
     h += section(gin, "namespace gin90 {", "#if LF_GIN90") + cond(gin, "#if LF_GIN90") + "}\n"
+    if n == "tin90":
+        return h + "#include <cuda_fp8.h>\n" + s[s.index("#ifndef OPUS_PF_TMAPS"):span(s,k)[0]]
     h += section(to, "#ifndef OPUS_PF_TMAPS", "namespace tout90 {")
     h += section(go, "namespace gout90 {", "struct Params {")
     h += cond(go, "#if LF_GIN90\ntemplate <int OFF>\nTR90_DEVI void mma64e8(")
     if n == "goutggin90":
-        return h + s[s.index("struct LayGG {") : span(s, k)[0]]
+        return h + s[s.index(gg_layout(s)) : span(s, k)[0]]
     h += "}\n" + section(to, "namespace tout90 {", "template <int R, int NST> struct Lay {")
     h += cond(to, "#if LF_GIN90\n__device__ __forceinline__ uint32_t e8x2t")
     h += s[s.index("struct LayTG {") : span(s, k)[0]]
     return h
+
+
+GT_KERNELS = ("goutTrans3F16K", "goutTrans3K")
+GT_LAUNCHER = "_ZN6gout9012runGateTransEPK6__halfS2_PKfPfimmb"
+
+
+def projection_headers(files, name, src, kernel_name):
+    """Use exactly the layout and device helpers from the selected tree."""
+    other = get(files, "goutggin90")
+    h = grid_headers(files, "goutggin90", other, "goutgGin90K")
+    h = h[:h.index(gg_layout(other))]
+    flash = get(files, "flash90")
+    anchor = "extern __device__ unsigned LF_FL_PVOVF;"
+    require(h.count(anchor) == 1, "Missing projection overflow declaration")
+    h = h.replace(
+        anchor,
+        anchor + "\n" + block(flash, "#define FL90_DEVI ", "\n")
+        + block(flash, "FL90_DEVI uint32_t expCarry2(", "\n"),
+    )
+    h += src[src.index("struct ParamsT {"):src.index("#if LF_GIN90\ntemplate <int OFF>\nTR90_DEVI void mma64e8(")]
+    h += src[src.index("struct LayT3 {"):span(src, "goutTrans3K")[0]]
+    if kernel_name == "goutTrans3F16K":
+        gap = src[span(src, "goutTrans3K")[2]:span(src, kernel_name)[0]]
+        require(not re.sub(r"//.*", "", gap).strip(), "Unexpected helpers in the 16-bit kernel preamble")
+    return h
+
+
+FLASH_LAUNCHER = re.compile(
+    r"^_Z(?:Z+)?N4fl90(?:13mixedQueriesN|12shortBias200|10oddQueries|4runR)I"
+)
+
+
+def flash_pinned_stubs(p0, specs):
+    """Add the 32-channel short flash kernels anchored to the main overflow flag."""
+    raw = capture(["nm", "--defined-only", str(p0)])
+    names = re.findall(r"(?m)^[0-9a-f]+ W (_ZN4fl908flash90KI\w+)$", raw)
+    require(names and len(names) <= 1024, "No supported flash90K weak stubs in this split")
+    out = {}
+    for symbol, row in zip(names, capture(["c++filt", *names]).splitlines()):
+        mat = re.fullmatch(r"void fl90::flash90K<([\w, -]+)>\(fl90::Params\)", row)
+        if not mat:
+            continue
+        args = mat[1].split(", ")
+        if (len(args) != 25 or args[0] != "4" or args[1] not in {"3", "4"}
+                or args[2:5] != ["__half", "1", "32"]
+                or args[12] not in {"4", "8", "10", "14", "18"} or args[23] not in {"24", "25"}):
+            continue
+        require(all(re.fullmatch(r"(?:true|false|__half|\d+)", t) for t in args),
+                "Unsupported flash90K arguments")
+        line = f"template __global__ void fl90::flash90K<{mat[1]}>(const __grid_constant__ fl90::Params);"
+        require(line not in specs.get("flash90K", []) and signature(line) not in out,
+                "Ambiguous split wrapper " + row)
+        specs.setdefault("flash90K", []).append(line)
+        out[signature(line)] = symbol
+    require(out, "No short-precision flash90K wrappers found")
+    return out
+
+
+def route_gt_calls(wd, main, externals, resident, output, flash=False):
+    """Retarget references in the host launch function of a private, unlinked object.
+
+    A kernel compiled into p0 owns the old device flag, registration and stub.
+    All three must stay together. ld -r declares the replacement externals.
+    Only the caller's RELA entries may change. The final linked references
+    and complete module inventory are checked separately.
+    """
+    import struct
+
+    args = ["objcopy"]
+    for sym, dst in externals.items():
+        args.extend(["--redefine-sym", sym + "=" + dst])
+    relink = wd / "gt-source.o"
+    call([*args, str(main), str(relink)], wd / "gt-source.log")
+    if not resident:
+        os.replace(relink, output)
+        return
+    require(shutil.which("ld"), "A native linker is required for resident gate kernels")
+    targets = [a for name in sorted(resident.values()) for a in ("-u", name)]
+    raw = wd / "gt-declared.o"
+    call(["ld", "-r", *targets, str(relink), "-o", str(raw)], wd / "gt-declared.log")
+    data = bytearray(raw.read_bytes())
+    # Parse only ELF64 little-endian relocatable objects from a local split.
+    require(
+        data[:7] == b"\x7fELF\x02\x01\x01" and struct.unpack_from("<H", data, 16)[0] == 1,
+        "Expected an ELF64 little-endian host object",
+    )
+    machine = struct.unpack_from("<H", data, 18)[0]
+    require(machine in (62, 183), "Unsupported host ISA")
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    size, count, names = struct.unpack_from("<HHH", data, 58)
+    require(
+        size == 64 and 0 < names < count and shoff + size*count <= len(data),
+        "Unsupported host section table",
+    )
+    table = [struct.unpack_from("<IIQQQQIIQQ", data, shoff+size*i) for i in range(count)]
+    def strings(index):
+        sec = table[index]
+        require(sec[1] == 3 and sec[4]+sec[5] <= len(data), "Missing host string table")
+        return data[sec[4]:sec[4]+sec[5]]
+
+    names = strings(names)
+    def name(index):
+        j = table[index][0]
+        return bytes(names[j:names.index(0,j)])
+    def launcher(i):
+        if not flash:
+            return name(i) == b".text." + GT_LAUNCHER.encode()
+        nm = name(i).decode("ascii", "replace")
+        return nm.startswith(".text.") and bool(FLASH_LAUNCHER.match(nm[6:]))
+
+    sections = [v for i,v in enumerate(table) if v[1] == 4 and 0 < v[7] < count and launcher(v[7])
+                and name(i) == b".rela"+name(v[7])]
+    require(len(sections) >= 1 if flash else len(sections) == 1, "Missing a distinct launcher in this build")
+    for rel in sections:
+        require(
+            rel[9] == 24 and rel[5] % 24 == 0 and rel[4]+rel[5] <= len(data)
+            and rel[6] == sections[0][6] and 0 < rel[6] < count and table[rel[7]][2] & 4,
+            "Unsupported launcher references",
+        )
+    symbols = table[rel[6]]
+    require(
+        symbols[1] == 2 and symbols[9] == 24 and symbols[5] % 24 == 0
+        and symbols[4]+symbols[5] <= len(data), "Unexpected host symbol table",
+    )
+    text = strings(symbols[6])
+    needed = {n.encode() for n in list(resident)+list(resident.values())}
+    entry = {}
+    for i in range(symbols[5]//24):
+        j, kind, _, section = struct.unpack_from("<IBBH", data, symbols[4] + i*24)
+        if not text.startswith(b"_ZN4fl90" if flash else b"_ZN6gout90", j):
+            continue
+        sym = bytes(text[j:text.index(0,j)])
+        if sym not in needed:
+            continue
+        k = sym.decode()
+        require(k not in entry, "Ambiguous kernel stub")
+        if k in resident:
+            require(
+                kind == 0x22 and 0 < section < count and name(section) == b".text."+sym,
+                "Expected a weak in-driver launch wrapper",
+            )
+        else:
+            require(section == 0 and kind == 0x10, "Expected an external replacement")
+        entry[k] = i
+    require(len(entry) == len(needed), "Kernel launch wrapper absent from split")
+    requested = {entry[k]:entry[v] for k,v in resident.items()}
+    changed = {i:0 for i in requested}
+    for rel in sections:
+        for pos in range(rel[4], rel[4]+rel[5], 24):
+            offset, op, idx, addend = struct.unpack_from("<QIIq", data, pos)
+            if idx in requested:
+                require(offset < table[rel[7]][5], "Invalid host relocation offset")
+                if machine == 62:
+                    require(op in (2,4,9,41,42) and addend == -4, "Unknown x86-64 kernel address")
+                else:
+                    require(op in (275,277,283,311,312) and addend == 0, "Unknown AArch64 kernel address")
+                struct.pack_into("<I", data, pos+12, requested[idx])
+                changed[idx] += 1
+    require(all(changed.values()), "Missing host-side kernel address")
+    replace(output, bytes(data))
+
+
+def gt_pinned_stubs(p0, specs):
+    """List the weak launch wrappers for the variants owned by the main CUDA module."""
+    raw = capture(["nm", "--defined-only", str(p0)])
+    names = [m[1] for m in re.finditer(r"(?m)^[0-9a-f]+ W (_ZN6gout90(?:14goutTrans3F16K|11goutTrans3K)I\w+)$", raw)]
+    if not names or (" W " + GT_LAUNCHER + "\n") not in raw:
+        return {}
+    out = {}
+    for symbol, row in zip(names, capture(["c++filt", *names]).splitlines()):
+        f = re.fullmatch(r"void gout90::(goutTrans3F16K|goutTrans3K)<(gout90::ParamsTE?)((?:, (?:true|false))+?)>\((gout90::ParamsTE?)\)", row)
+        if not f or f[2] != f[4]:
+            continue
+        k, pt, args, _ = f.groups()
+        line = f"template __global__ void gout90::{k}<{pt}{args}>(const __grid_constant__ {pt});"
+        require(line not in specs.get(k, []) and signature(line) not in out, "Ambiguous split wrapper " + row)
+        specs.setdefault(k, []).append(line)
+        out[signature(line)] = symbol
+    return out
 
 
 def body_jobs(files, active, specs):
@@ -718,8 +976,10 @@ def body_jobs(files, active, specs):
             prefix = (
                 affn_header
                 if n == "atomffn90ln"
+                else projection_headers
+                if n == "gout90"
                 else grid_headers
-                if n in ("goutggin90", "tout90")
+                if n in ("goutggin90", "tout90", "tin90")
                 else heads
             )
             if n == "tok90" or k in ("streamRows16_D16_4x3K", "streamRows16_D16_4x4K"):
@@ -819,6 +1079,42 @@ def link_objects(cache, tc, objects, cold_files, out):
     ]
     dt = call(args, cache / (out + ".link.log"))
     return link, dt
+
+
+def split_toolkit_check(tc, main):
+    """Check the CUDA major.minor in the compiled driver before rebuilding a kernel."""
+    version = re.search(r"\brelease (\d+\.\d+)\b", capture([tc.nvcc, "--version"]))
+    require(version, "Cannot identify nvcc release at " + tc.nvcc)
+    # The first cubin header comes before a very large ELF dump. Keep the read bounded.
+    with sp.Popen(["cuobjdump", "-elf", str(main)], stdout=sp.PIPE, stderr=sp.STDOUT) as proc:
+        try:
+            prefix = proc.stdout.read(4096).decode("utf-8", "replace")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    base = re.search(r"\btoolkit\s*=\s*(\d+\.\d+)\b", prefix)
+    if base:
+        require(
+            base[1] == version[1],
+            f"CUDA toolkit mismatch. Split p0.o uses {base[1]}, {tc.nvcc} uses {version[1]}. "
+            "Put the split's CUDA bin directory first in PATH. CUtensorMap alignment can change.",
+        )
+    else:
+        # Some older cuobjdump releases omit the toolkit field. Compare each parameter bank too.
+        log("No toolkit field in the split header. Checking matching kernel parameter banks.")
+    return {"split": base[1] if base else None, "nvcc": version[1], "compiler": tc.nvcc}
+
+
+def check_parameter_bank(label, old, new):
+    # cuobjdump -res-usage orders REG STACK SHARED LOCAL CONSTANT[0] ... on Hopper.
+    if old is None:
+        return
+    require(len(old) >= 5 and len(new) >= 5, "Missing parameter bank size for " + label)
+    require(
+        old[4] == new[4],
+        f"{label} launch ABI mismatch. CONSTANT[0] changed {old[4]} -> {new[4]} bytes. "
+        "Check the split's CUDA version, headers and kernel parameter layout.",
+    )
 
 
 def resource_table(path):
@@ -1041,7 +1337,9 @@ def probe_specs(files, active, labels):
     """Create a compile-only request. Never infer actual dispatch from a probe."""
     tokens = {k: n for n, ks in active.items() for k in ks}
     ns = {
+        "tin90": "tin90",
         "goutggin90": "gout90",
+        "gout90": "gout90",
         "tout90": "tout90",
         "denoisegemm90": "dgemm90",
         "tok90": "tk90",
@@ -1059,7 +1357,7 @@ def probe_specs(files, active, labels):
             line = k
         else:
             m = re.fullmatch(
-                r"(\w+)<((?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::ParamsGGE?)(?:,(?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::ParamsGGE?))*)>",
+                r"(\w+)<((?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::Params(?:GG|T)E?|tin90::(?:Edge)?Params)(?:,(?:-?\d+|true|false|__half|__nv_bfloat16|float|gout90::Params(?:GG|T)E?|tin90::(?:Edge)?Params))*)>",
                 label,
             )
             require(
@@ -1083,7 +1381,15 @@ def probe_specs(files, active, labels):
                     r"\b" + re.escape(k) + r"\s*\(\s*const\s+__grid_constant__\s+(\w+)\s+\w+\s*\)", code
                 )
                 require(p is not None, "Unsupported kernel arguments for " + k)
-                if n == "goutggin90":
+                if n == "gout90":
+                    pt = m[2].split(",")[0]
+                    require(pt in ("gout90::ParamsT", "gout90::ParamsTE"), "First argument must be a projection tuple")
+                    params = "const __grid_constant__ " + pt
+                elif n == "tin90":
+                    fields = m[2].split(",")
+                    require(len(fields)>=3 and fields[2] in ("tin90::Params","tin90::EdgeParams"), "Use a fully qualified tin90 parameter type")
+                    params = "const __grid_constant__ " + fields[2]
+                elif n == "goutggin90":
                     fields = m[2].split(",")
                     require(
                         len(fields) >= 3 and fields[2] in ("gout90::ParamsGG", "gout90::ParamsGGE"),
@@ -1138,6 +1444,36 @@ def issue_summary(assembly):
     )
 
 
+def gmma_counts(assembly):
+    """Count GMMA markers and waits in one cuobjdump function, including predicated code."""
+    pattern = r"(?m)^[ \t]*/\*[\da-fA-F]+\*/[ \t]+(?:@!?U?P\w+[ \t]+)?([A-Z][A-Z0-9._]*)\b([^;\n]*)"
+    total = marked = arrived = zero = positive = 0
+    for op, args in re.findall(pattern, assembly):
+        if op.split(".", 1)[0].endswith("GMMA"):
+            total += 1
+            marked += int(re.search(r"\bgsb0\b", args) is not None)
+        elif op == "WARPGROUP.ARRIVE":
+            arrived += 1
+        elif op == "WARPGROUP.DEPBAR.LE":
+            m = re.search(r"\bgsb0,\s*(0x[\da-fA-F]+|\d+)\b", args)
+            if m:
+                if int(m[1], 0):
+                    positive += 1
+                else:
+                    zero += 1
+    return total, marked, arrived, zero, positive
+
+
+def gmma_summary(assembly):
+    total, marked, arrived, zero, positive = gmma_counts(assembly)
+    if not total:
+        return ""
+    return (
+        f"\n  GMMA {total}  gsb0 {marked}  ARRIVE {arrived}  wait 0 {zero}  wait 1+ {positive}"
+        + ("  Check grouping against control." if total >= 4 and 10 * zero >= 9 * total else "")
+    )
+
+
 def sass_summary(obj, symbol):
     """Count static instructions, including predicated code, in one device function."""
     text = capture(["cuobjdump", "-sass", str(obj)])
@@ -1172,6 +1508,7 @@ def sass_summary(obj, symbol):
     return (
         f"  Static SASS, {len(ops)} instructions, selected opcodes: "
         + ", ".join(f"{op} {totals[op]}" for op in sorted(totals))
+        + gmma_summary(selected[0])
         + (issue_summary(selected[0]) if "streamRows" in symbol else "")
     )
 
@@ -1206,9 +1543,14 @@ def probe(args):
             "streamRows16_4x2K",
             "streamRows8_4x2K",
             "streamRows16_D16_4x2K",
+            "streamRows8_4x3K",
+            "streamRows8_4x3bsK",
+            "streamRows16_4x3K",
         ],
         "tout90": ["toutGin90K"],
+        "tin90": ["tin90K"],
         "goutggin90": ["goutgGin90K"],
+        "gout90": list(GT_KERNELS),
         "upswiglu90": [UP_EXTRA, "upSwigluE8ZeroY128x256PersistK"],
         "denoisegemm90": [
             "fp8ZeroYTileK",
@@ -1289,6 +1631,7 @@ def no_flags(code, tag):
 
 
 SP_RECIPES = {
+    "gout90": list(GT_KERNELS),
     "atomffn90ln": ["atomQkv90LnK", "atomFfn90LnK"],
     "flash90": ["flash90K", "streamRows16_4x2K", "streamRows8_4x2K", "streamRows16_D16_4x2K"],
     "tout90": ["toutGin90K"],
@@ -1438,16 +1781,58 @@ inline bool allowLegacyApprox(){return !approxManaged()||allowApprox();}
     return src
 
 
+def allow_approx_definition(common):
+    """Match the level 1 guard, allowing source alignment but no arithmetic changes."""
+    return re.search(
+        r"(?m)^[ \t]*inline[ \t]+bool[ \t]+allowApprox\(\)[ \t]*\{[ \t]*return[ \t]+APPROX_MODE[ \t]*>[ \t]*0[ \t]*;[ \t]*\}[ \t]*$",
+        common,
+    ) is not None
+
+
+def level2_guard(common):
+    """Reuse the original approximation state only for launchers with the expected level 2 check."""
+    label = "inline bool allowApprox2()"
+    require(common.count(label) == 1, "Missing or ambiguous level 2 flag")
+    allow2 = block(common, label, "}")
+    require(
+        re.sub(r"[ \t]", "", allow2.strip()) == "inlineboolallowApprox2(){returnAPPROX_MODE>=2;}",
+        "Unknown level 2 flag",
+    )
+    return "\nnamespace lfmath {\n" + allow2 + "\n}\n"
+
+
+def shared_zy_floor(s):
+    """Retain the shared ZeroY row threshold in the base fingerprint and emit its pinned value."""
+    if not re.search(r"\bZY_LO\b", s):
+        return ""
+    defs = re.findall(r"(?m)^[ \t]*constexpr[ \t]+int[ \t]+ZY_LO[ \t]*=[ \t]*[0-9]+[ \t]*;[ \t]*(?://[^\n]*)?$", s)
+    require(len(defs) == 1, "Missing or ambiguous ZeroY row threshold")
+    return defs[0] + "\n"
+
+
+def shared_zy_config(s):
+    """Include the original cluster switch. Its users span dispatchers, so a change requires a fresh split."""
+    key = "inline bool zyCl12On("
+    if key not in s:
+        return ""
+    require(s.count(key) == 1, "Duplicate cluster switch")
+    code = block(s, key, "\n}")
+    require("inline " not in code[len(key):], "Unsupported cluster switch")
+    return code.replace("zyCl12On(", "warp_stage_zyCl12On(")
+
+
 def zy16_expand(files, wide=False):
     kernels = ZY16_ALL if wide else ZY16_KERNELS
     launches = ZY16_ALL_LAUNCH if wide else ZY16_LAUNCH
     s = get(files, "denoisegemm90")
     c = get(files, "common")
     require(
-        "#define LF_TLS\n" in c and "inline bool allowApprox() { return APPROX_MODE > 0; }" in c,
+        "#define LF_TLS\n" in c and allow_approx_definition(c),
         "Unknown runtime flags",
     )
     src = zy16_host(s)
+    if "lfmath::allowApprox2" in s:
+        src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace dgemm90 {\n" + block(s, "struct ZeroYP {")
@@ -1470,6 +1855,9 @@ def zy16_expand(files, wide=False):
     src += s[i : s.index("{", i)].removeprefix("inline ").rstrip() + ";\n"
     src += "int smCount();\nbool use522Ct(int);\nbool useZy192(int);\n"
     src += block(s, "template <typename K, typename... A>\ninline void pdlLaunchCl2D", "\n}")
+    src += shared_zy_floor(s)
+    if wide:
+        src += shared_zy_config(s)
     for name in [
         "launchF16ZeroY1Wg",
         "launchF16ZeroY2Wg",
@@ -1491,6 +1879,9 @@ def zy16_expand(files, wide=False):
     for name in [
         "dgHaccEligible",
         "dgHaccOn",
+        "dgHaccShortN96Eligible",
+        "dgHaccShortN96On",
+        "zy2N96On",
         "useZy64x96",
         "useZy128x96",
         "useZy16N96",
@@ -1532,8 +1923,12 @@ def zy16_expand(files, wide=False):
         excise(h)
     src += "}\n"
     rename = launches + [
+        "zyCl12On",
         "dgHaccEligible",
         "dgHaccOn",
+        "dgHaccShortN96Eligible",
+        "dgHaccShortN96On",
+        "zy2N96On",
         "useZy64x96",
         "useZy128x96",
         "useZy16N96",
@@ -1657,12 +2052,72 @@ int main(int argc, char** argv) {
     return [host, path]
 
 
-def mix_expand(files):
+MIX_BM_HEAD = "template <int ST, int BM = 192>\ninline bool launchMixTile192Persist("
+MIX_ORIG_HEAD = "template <int ST>\ninline bool launchMixTile192Persist("
+MIX_ALIAS = "WarpQmixScreenParams"
+MIX_BM_CHOICES = ((4,192),(4,128),(5,128))
+
+
+def mix_bm_bridge(files):
+    """Check the precise selection lambda and undo only its three call redirects for comparison."""
+    s = get(files, "diffusion")
+    i = s.index("                // (128-row tiles, two consumer warpgroups: AF3_QKVG8_MIXBM=128.")
+    j = s.index("                };\n", i) + len("                };\n")
+    chooser = s[i:j]
+    require(digest(chooser) == "c7c0687e51dceced6a0fb01e422d8e53f2fa0493a330457b53e9bd66818160fe", "Mixed BM selection changed")
+    require(s.count("mixL(") == 3 and s.count("mixed = mixL(") == 3, "Missing mixed calls")
+    original = (s[:i]+s[j:]).replace("mixed = mixL(", "mixed = dgemm90::launchMixTile192Persist<4>(")
+    return original, chooser
+
+
+def mix_bm_normalize(s):
+    """Only the new tensor map, dimensions, and bodies can differ in this bridge."""
+    s, count = re.subn(r"(?m)^  CUtensorMap tmX8b;[ \t]*//[^\n]*\n", "", s)
+    require(count==1, "Unknown extended MixP layout")
+    st="template <int ST, bool HACC, int BM = 192, bool DB = false>\n__global__ void __launch_bounds__(128 * (BM / 64 + 1), 1)\nmixTile192PersistK("
+    st0="template <int ST, bool HACC>\n__global__ void __launch_bounds__(512, 1)\nmixTile192PersistK("
+    require(s.count(st) == 1, "Unknown BM kernel signature")
+    j=s.index(st)
+    i=s.index("// (BM = 128: two consumer warpgroups, 384 threads, tiles of 128 rows")
+    require(i<j and all(x.startswith("//") and not x.endswith("\\") for x in s[i:j].splitlines()), "Unexpected definition near mixed projection")
+    return (s[:i]+s[j:]).replace(st,st0).replace(MIX_BM_HEAD,MIX_ORIG_HEAD)
+
+
+def mix_bm_host(src, head, spec, body, chooser):
+    require(body.rstrip().endswith("}"), "Incomplete mixed template")
+    body = body.rstrip()[:-1]
+    if chooser is None:
+        # Against a matching full split replace all three weak BM host launchers.
+        src += head.rstrip() + ";\n"
+        for st,bm in MIX_BM_CHOICES:
+            fn=spec.replace("template <int ST, int BM = 192>", "template <>")
+            fn=fn.replace("launchMixTile192Persist(", f"launchMixTile192Persist<{st}, {bm}>(")
+            src+=fn+"{\n"+f"  constexpr int ST = {st}, BM = {bm};\n"+body+"\n}\n"
+        return src+"}\n"
+    # The stock driver still calls <4>. Keep that exact ABI and delegate to a helper
+    # with a private parameter type, private statics and the draft's selection rule.
+    decl=spec.replace("template <int ST, int BM = 192>", "template <>").replace(
+        "launchMixTile192Persist(", "launchMixTile192Persist<4>(")
+    decl0=head.replace("template <int ST, int BM = 192>", "template <int ST>")
+    src += decl0.rstrip()+";\n"
+    args=decl.split("(",1)[1].rsplit(")",1)[0].split(",")
+    names=[a.strip().split()[-1] for a in args]
+    require(len(names)==26 and all(n.isidentifier()for n in names), "Unexpected mixed arguments")
+    helper=spec.replace("template <int ST, int BM = 192>", "template <int ST, int BM>").replace(
+        "bool launchMixTile192Persist(", "inline bool warp_stage_mix(")
+    src+=helper+"{"+body+"\n}\n"
+    src+=decl+"{\n"+chooser.replace("dgemm90::launchMixTile192Persist<","warp_stage_mix<")
+    src+="  return mixL("+", ".join(names)+");\n}\n}\n"
+    require(MIX_ALIAS not in src, "Reserved mix parameter name")
+    return re.sub(r"\bMixP\b",MIX_ALIAS,src)
+
+
+def mix_expand(files, bridge=False):
     """Supply an out-of-line explicit specialization of the shared mixed-precision launcher."""
     s = get(files, "denoisegemm90")
     c = get(files, "common")
     require(
-        "#define LF_TLS\n" in c and "inline bool allowApprox() { return APPROX_MODE > 0; }" in c,
+        "#define LF_TLS\n" in c and allow_approx_definition(c),
         "Unknown runtime flags",
     )
     src = (
@@ -1687,22 +2142,51 @@ extern std::vector<std::function<void()>> FORGET_HOOKS;
     i, j, z = span(s, "mixTile192PersistK")
     src += s[i:j].rstrip() + ";\n"
     normalized = s[:j] + s[z:]
-    signature = "template <int ST>\ninline bool launchMixTile192Persist("
+    bm = MIX_BM_HEAD in s
+    signature = MIX_BM_HEAD if bm else MIX_ORIG_HEAD
     require(s.count(signature) == 1, "Unknown launcher in mixed projection")
     fun = block(s, signature, "\n}")
     decl, body = fun.split("{", 1)
     head = decl.replace("inline bool ", "bool ")
-    src += head.rstrip() + ";\n"
-    src += (
-        head.replace("template <int ST>", "template <>").replace(
-            "launchMixTile192Persist(", "launchMixTile192Persist<4>("
-        )
-        + "{\n  constexpr int ST = 4;\n"
-        + body
-        + "\n}\n"
+    if not bm:
+        src += head.rstrip() + ";\n"
+    # Keep default arguments on the primary declaration only.
+    spec = re.sub(r"\b(int[ \t]+skip(?:Lo|Hi))[ \t]*=[ \t]*0(?=\s*[,)])", r"\1", head)
+    # The transposed V launcher optionally emits E4M3 queries and keys.
+    spec = re.sub(r"\b((?:uint8_t\*[ \t]+qk8|const float\*[ \t]+qBias))[ \t]*=[ \t]*nullptr(?=\s*[,)])", r"\1", spec)
+    spec = re.sub(r"\b(float[ \t]+qkS)[ \t]*=[ \t]*1\.f(?=\s*[,)])", r"\1", spec)
+    # Optional signed Q/K route. The primary declaration and the fingerprint
+    # keep all five defaults. Only the explicit specialization omits them.
+    spec = re.sub(
+        r"(\bfloat[ \t]+qkS\s*,\s*const uint8_t\*[ \t]+x8i)\s*=\s*nullptr"
+        r"(\s*,\s*const uint8_t\*[ \t]+w8i)\s*=\s*nullptr"
+        r"(\s*,\s*const float\*[ \t]+rowS)\s*=\s*nullptr"
+        r"(\s*,\s*const float\*[ \t]+colS)\s*=\s*nullptr"
+        r"(\s*,\s*int[ \t]+i8Form)\s*=\s*1(?=\s*\)\s*$)",
+        r"\1\2\3\4\5", spec,
     )
+
+    require("=" not in spec.removeprefix("template <int ST, int BM = 192>" if bm else ""), "Unexpected default argument in the mixed projection launcher")
     clean = files.copy()
-    clean["af3/src/denoisegemm90.cuh"] = normalized.replace(fun, decl.rstrip() + ";\n").encode()
+    if bm:
+        chooser = None
+        if bridge:
+            restored, chooser = mix_bm_bridge(files)
+            clean["af3/src/diffusion.cuh"] = restored.encode()
+        src = mix_bm_host(src, head, spec, body, chooser)
+    else:
+        src += (
+            spec.replace("template <int ST>", "template <>").replace(
+                "launchMixTile192Persist(", "launchMixTile192Persist<4>("
+            )
+            + "{\n  constexpr int ST = 4;\n"
+            + body
+            + "\n}\n"
+        )
+    normalized = normalized.replace(fun, decl.rstrip() + ";\n")
+    if bridge:
+        normalized = mix_bm_normalize(normalized)
+    clean["af3/src/denoisegemm90.cuh"] = normalized.encode()
     return src, fp(clean)
 
 
@@ -1711,10 +2195,14 @@ def flash_expand(files, route):
     s = get(files, "flash90")
     c = get(files, "common")
     require(
-        "#define LF_TLS\n" in c and "inline bool allowApprox() { return APPROX_MODE > 0; }" in c,
+        "#define LF_TLS\n" in c and allow_approx_definition(c),
         "Unknown runtime flags",
     )
     src = zy16_host(s) + "#include <type_traits>\n"
+    level2 = route == "flashd16" and "inline bool use192sLevel2()" in s
+    if level2:
+        # Keep the optional C144 level distinct from a bare --approx.
+        src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "int trunkPdlMask();\n" + block(
@@ -1733,10 +2221,18 @@ def flash_expand(files, route):
         + block(s, "inline void fillTailBal(", "\n}")
         + block(s, "inline bool fillSplit16(", "\n}")
     )
+    if route == "flash16" and "++BIAST16_LAUNCHES" in s:
+        require("inline LF_TLS unsigned BIAST16_LAUNCHES = 0;" in c, "Unexpected transposed-bias launch counter")
+        src += "extern LF_TLS unsigned BIAST16_LAUNCHES;\n"
     if route == "flashd16":
         src += block(s, "inline bool use279Approx()", "\n}")
-    if route == "flash8":
+        if level2:
+            src += block(s, "inline bool use192sLevel2()", "}")
+    if route in ("flash8", "flash8x3"):
         src += block(s, "inline int pv8Level()", "}") + block(s, "inline bool pv8Env()", "}")
+    if route == "flash8":
+        s, declared, _, _ = flash8_addition(s)
+        src += declared
     if route == "flashd16":
         s, declared, _, _ = variant_block(s, route)
         src += declared
@@ -1912,7 +2408,7 @@ def tok3_check(base, inp):
     )
 
 
-def tok_expand(files, short=False):
+def tok_expand(files, short=False, vt=False, r4=False):
     s = get(files, "tok90")
     c = get(files, "common")
     f = get(files, "flash90")
@@ -1933,8 +2429,50 @@ def tok_expand(files, short=False):
         block(s, "struct VtParams : Params {")
         + "\nextern float TOK90_E8, TOK90_VT8_SCALE;\nextern bool TOK90_RAN,TOK90_V256,TOK90_VT8_RAN;\nextern const uint8_t* TOK90_VT8;\n"
     )
+    if not short and not vt and not r4 and "TOK90_QK8" in s:
+        for declaration in ("const uint8_t* TOK90_QK8 = nullptr", "bool TOK90_QK8_RAN = false"):
+            require(
+                s.count("inline LF_TLS " + declaration + ";") == 1,
+                "Unexpected storage or type for the E4M3 token state",
+            )
+            src += "extern " + declaration.split(" = ")[0] + ";\n"
     src += "bool tokPvHaccEnv();\nbool tok192aEnv();\nint tok2x2PipeEnv();\nbool tok7wg600Env();\nint tokDeviceSms();\nbool vt8_7wgOn();\nbool vt8Takes(int,int,int);\nCUtensorMapL2promotion tokKvL2p(int);\nCUtensorMapL2promotion tokBL2p(int);\n"
     src += block(s, "inline CUtensorMap tokMap3(", "\n}") + block(s, "inline bool tokMap4(", "\n}")
+    if vt:
+        # Keep the original one-wave dispatch. Override only its V-transposed launcher.
+        for marker in ("static constexpr int VT_RAW =", "static constexpr int VT_SLAB ="):
+            src += block(s, marker, ";")
+        for marker in ("struct LayR3W {", "struct R3VtParams : R2TailParams {", "struct LayR3VT {"):
+            src += block(s, marker)
+        i, j, z = span(s, "tok90R3_pv8tK")
+        src += s[i:j].rstrip() + ";\n"
+        fun = block(s, "inline void launchR3Pv8t(const R2TailParams& pt, dim3 grid) {", "\n}")
+        require(s.count(fun) == 1, "Unknown transposed token launcher")
+        src += fun.replace("inline void launchR3Pv8t(", "inline void warp_stage_launchR3Pv8t(", 1)
+        src += "void launchR3Pv8t(const R2TailParams& pt, dim3 grid) {warp_stage_launchR3Pv8t(pt, grid); }\n}\n"
+        clean = files.copy()
+        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).encode()
+        return src, fp(clean)
+    if r4:
+        # Keep the 80-CTA fallback and its layout bound to the original split.
+        # Only the existing ten R4_128 bodies may change. Retain the launcher ABI.
+        src += "extern bool TOK90_BIASPRE;\nbool useTokShortApprox();\nbool tokS192ShortOn();\n"
+        src += block(s, "struct LayR4W {")
+        a, b, _ = span(s, "tok90R4OneWaveK")
+        src += s[a:b].rstrip() + ";\n"
+        i, j, z = span(s, "tok90R4_128ctaK")
+        la = s.rindex("\ntemplate", 0, s.index("struct LayR4_128T {")) + 1
+        require("using LayR4_128 = LayR4_128T<false>;" in s[la:i] and "__global__" not in s[la:i],
+                "Unsupported R4 layout")
+        src += s[la:j].rstrip() + ";\n"
+        fun = block(s, "inline void runR4OneWave(", "\n}")
+        proto = fun.split("{",1)[0].removeprefix("inline ").rstrip()
+        require(s.count(fun) == 1 and proto.count("(") == 1, "Unknown R4 dispatcher")
+        src += fun.replace("inline void runR4OneWave(", "inline void warp_stage_runR4OneWave(",1)
+        src += proto + " {warp_stage_runR4OneWave(qkvg,bias,stride,out,n,heads,rows,scale,qBias);}\n}\n"
+        clean = files.copy()
+        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).encode()
+        return src, fp(clean)
     if short:
         # Strong replacement restricted to the seven-tile specialization. Retain the
         # original nine-tile path and its callers, including any callable short fallback.
@@ -2064,6 +2602,17 @@ bool pdlOn();
 namespace tri90 {int smCount();}
 """
     )
+    launchers = fun + (block(s, "inline void runQkvLn(", "\n}") if qkv else "")
+    if "lfmath::allowApprox2" in launchers:
+        require("#define LF_TLS\n" in c and allow_approx_definition(c), "Unknown atom approximation flags")
+        src += "namespace lfmath { extern int APPROX_MODE; }\n" + level2_guard(c)
+    if "fp8TriHopper(" in launchers:
+        src += "bool fp8TriHopper();\n"
+    for helper, header in [("absMaxHK", "triin90"), ("transW1e4K", "pair90")]:
+        if "tri90::" + helper + "<<<" in launchers:
+            tri = files["ef2/src/" + header + ".cuh"].decode()
+            proto = block(tri, "__global__ void " + helper + "(", "{").rstrip("{\n ")
+            src += "namespace tri90 { " + proto + "; }\n"
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += "extern LF_TLS cudaStream_t STREAM;\n"
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
@@ -2091,6 +2640,8 @@ namespace tri90 {int smCount();}
         (ef, "packAtomFfnWDnK"),
     ]:
         src += block(v, "__global__ void " + name + "(", "{").rstrip("{\n ") + ";\n"
+    if "packAtomFfnE8K<<<" in fun:
+        src += block(s, "__global__ void packAtomFfnE8K(", "{").rstrip("{\n ") + ";\n"
     if "atomFfn90Ln2K(" in s:
         src += block(s, "struct Ln2Lay {")
     for v, name in [(s, "atomFfn90LnK"), (t, "atomFfn90LnTK")] + (
@@ -2285,6 +2836,8 @@ def affn_list(base, inp, p0, exe, args, flags, wd, bank):
         "Need unchanged weak atom launchers: " + str(sorted(keys)[:2]),
     )
     state = {"STREAM", "FORGET_HOOKS"}
+    if "lfmath::allowApprox2" in host:
+        state.add("_ZN6lfmath11APPROX_MODEE")
     require(state <= names(obj, "U") and state <= names(p0, "u"), "Atom driver must share stream and hooks")
     spec = gather_specs(obj, active)
     raw = sorted(k for k in names(obj, "U") if any(n in k for n in active["atomffn90ln"]))
@@ -2669,7 +3222,226 @@ def tin_list(base, inp, p0, exe, args, flags, wd, bank):
     return obj, {k: (gpu, "")}, resources, meta
 
 
+
+def gg_sig(s):
+    a,b,_=span(s,"goutgGin90K")
+    return s[a:b].rstrip()
+
+
+def gg_changed(base, inp):
+    old=get(base,"goutggin90")
+    new=get(inp,"goutggin90")
+    return gg_sig(new)!=gg_sig(old) or gg_layout(old)!=gg_layout(new)
+
+
+def gg_compatibility(old, edited):
+    """Allow the frozen launch ABI plus a second, explicit nine-argument overload."""
+    a, b = gg_sig(old), gg_sig(edited)
+    require(a.count("__launch_bounds__(LayGG::NTHR, 1)")==1 and "struct LayGG {" in gg_layout(old),
+            "This comparison requires the unextended GG split")
+    clean, hits = re.subn(r",\s*int\s+RW\s*=\s*2\s*>", ">", b)
+    clean = clean.replace("LayGG_<RW>::NTHR","LayGG::NTHR")
+    require(hits==1 and clean.split()==a.split(), "Only a ninth int RW = 2 parameter and its launch bound can be added")
+    require("using LayGG = LayGG_<2>;" in gg_layout(edited), "Keep the original two-group LayGG alias")
+
+    def calls(src):
+        f = block(src,"inline bool runGateGin(","\n}")
+        rows = [line.strip() for line in f.splitlines() if
+                any(k in line for k in ("smemAttrNamed(", "trunkPdlLaunch", "const unsigned grid ="))]
+        return [r for r in rows if "LayGG_<3>" not in r]
+    require(calls(old)==calls(edited),"Existing GG attributes and launch settings must stay fixed")
+    expected = dict(RW=2,NTHR=256,HTILE=16384,WOUT_O=0,WG_O=32768,WQKV_O=65536,
+                    P_O=163840,XY_O=196608,WB_O=229376,BAR_O=230400,AF_O=230464,SMEM=232000,
+                    K136_P_O=165888,K136_XY_O=198656,K136_BAR_O=231424,K136_SMEM=231488)
+    stmt = "".join(f'static_assert(LayGG::{k} == {v}, "GG legacy layout differs");\n' for k,v in expected.items())
+    return a, stmt
+
+
+def tin90_expand(files):
+    """Override both tin launchers and leave projection caches and job state with the original driver."""
+    s=get(files,"tin90")
+    c=get(files,"common")
+    require("#define LF_TLS\n" in c and allow_approx_definition(c), "Unsupported tin driver state")
+    def part(t,left,right):
+        x=t.index(left)
+        return t[x:t.index(right,x)]
+    def decl(t,start):
+        return part(t,start,"{").removeprefix("inline ").rstrip()+";\n"
+    a,b,e=span(s,"tin90K")
+    body=s[a:e]
+    require(s.count(body)==1 and "const __grid_constant__ P p" in body, "Unknown tin projection declaration")
+    host=zy16_host(s)+"""
+#include <cuda_bf16.h>
+#include <array>
+#include <set>
+#include <tuple>
+#include <functional>
+#include <cmath>
+#include <unistd.h>
+#include <mutex>
+size_t smemLimit();
+extern std::vector<std::function<void()>> FORGET_HOOKS;
+int trunkPdlMask();
+int h90TriMin();
+"""
+    host+=block(c,"#ifndef LF_TLS","#endif")+block(c,"#define CK(","while (0)")
+    host+=block(c,"template <class... KA, class... A>\ninline void pdlLaunch","\n}")
+    host+=block(c,"template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch","\n}")
+    host+=block(c,"inline bool fitsSmem(","\n")
+    host+=block(c,"template <class K> void smemAttrNamed(","\n}")
+    if "inline bool pTrim16On(" in c: host+=decl(c,"inline bool pTrim16On(")   # (C172 run16 gate, common.cuh; older sources have none)
+    host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
+    host+="namespace tin90 {\n"+part(s,"constexpr int C = 128, KS = C / 16,", "#if LF_GIN90")
+    host+=block(s,"struct EdgeParams : Params {")
+    for fun in ("packed","packed4","packed4iFolded","packed4i"):
+        host+=decl(s,"inline const half* "+fun+"(")
+    host+="template <bool HALF_G = false>\n"+decl(s,"inline const half* packed4iFolded64(")
+    host+=decl(s,"inline const uint4* lnhPacked(")+decl(s,"inline const uint8_t* tinE8Weight(")
+    host+=decl(s,"inline bool tinE8On(")
+    if "inline bool edge513(" in s: host+=decl(s,"inline bool edge513(")   # (host helper since C164; older sources have none)
+    host+=block(s,"struct LnhFuse {")+"extern LF_TLS LnhFuse LNH;\n"
+    host+=block(s,"inline void lnhStandalone(","\n")+block(s,"inline bool lnhTake(","\n}")+block(s,"struct LnhForkAfter {")
+    host+=s[a:b].rstrip()+";\n"
+    cleaned=s.replace(body,"\n")
+    for fn,tail in [("run16","a, b, L, Lp, T, wantHalf, wroteHalf"),("run","Wg, a, b, t2, L, Lp, T, packedW, bias")]:
+        marker="inline bool "+fn+"("
+        entry=block(s,marker,"\n}")
+        head=entry.split("{",1)[0].removeprefix("inline ").rstrip()
+        require(s.count(entry)==1 and "tin90K<" in entry and entry.count(fn+"(")==1,"Unknown tin dispatch")
+        host+=entry.replace(marker,"inline bool warp_stage_"+fn+"(")
+        host+=head+" { return warp_stage_"+fn+"(pair16, pair, mask, lnScale, lnOffset, Wp, Wgate, "+tail+"); }\n"
+        cleaned=cleaned.replace(entry,head+";\n")
+    clean=files.copy()
+    clean["af3/src/tin90.cuh"]=cleaned.encode()
+    return host+"}\n",fp(clean)
+
+
+def tin90_state(driver, base):
+    symbols = {"STREAM", "FORGET_HOOKS", "_ZN5tin903LNHE"}
+    uses = set(capture(["nm", "-u", str(driver)]).split())
+    shared = {
+        row[2] for line in capture(["nm", "--defined-only", str(base)]).splitlines()
+        if len(row := line.split()) == 3 and row[1] in ("u", "V")
+    }
+    require(symbols <= uses and symbols <= shared, "Missing shared tin job state or unsupported storage model")
+
+
+
+def gg_state(driver, base):
+    symbols = {"STREAM", "FORGET_HOOKS", "_ZN6gout908FUSE_GINE", "_ZN4fl908GATE_OUTE",
+               "_ZN6lfmath11APPROX_MODEE", "_ZN4fl9011PV_HACC_OFFE", "_ZN4fl9012PV_HACC_HOLDE",
+               "_ZN4fl907V8T_BUFE", "_ZN4fl9010BLK32K_BUFE", "_ZN4fl909Q_COMPACTE"}
+    uses = set(capture(["nm","-u",str(driver)]).split())
+    shared = {t[2] for row in capture(["nm","--defined-only",str(base)]).splitlines()
+              if len(t:=row.split())==3 and t[1] in ("u","V")}
+    require(symbols <= uses and symbols <= shared, "Missing shared GG job state or unsupported storage model")
+
+
+def gg_expand(files, old_signature=""):
+    """Build a strong replacement for the fused grid output/input host routine."""
+    s = get(files, "goutggin90")
+    c = get(files, "common")
+    fl = get(files, "flash90")
+    go = get(files, "gout90")
+    tf = get(files, "flash_tc5")
+    require("#define LF_TLS\n" in c and allow_approx_definition(c), "Unknown launcher storage or approximation mode")
+
+    def part(t, left, right):
+        i = t.index(left)
+        return t[i:t.index(right, i)]
+
+    def decl(t, start):
+        return part(t, start, "{").removeprefix("inline ").rstrip() + ";\n"
+
+    kernels = "goutgGin90K"
+    a, b, e = span(s, kernels)
+    head = s[a:b].rstrip()
+    entry = block(s, "inline bool runGateGin(", "\n}")
+    ghead = entry.split("{", 1)[0].removeprefix("inline ").rstrip()
+    layout = gg_layout(s)
+    require(s.count(entry) == 1 and s.count(layout) == 1 and s.count(s[a:e])==1, "Ambiguous GG layout")
+    host = zy16_host(s) + """
+#include <cuda_bf16.h>
+#include <map>
+#include <cstring>
+#include <cuda/annotated_ptr>
+#include <array>
+#include <set>
+#include <mutex>
+#include <tuple>
+#include <functional>
+#include <unistd.h>
+extern std::vector<std::function<void()>> FORGET_HOOKS;
+int trunkPdlMask();
+size_t smemLimit();
+bool fp8TriHopper();
+"""
+    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in c[c.index("inline int compactQEnv(") : c.index("inline uint8_t* v8tScratch(")]:
+        host += level2_guard(c)
+    host += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
+    host += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
+    host += block(c, "template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch", "\n}")
+    host += block(c, "inline bool fitsSmem(", "\n") + block(c, "template <class K> void smemAttrNamed(", "\n}")
+    host += "namespace ptc {\n"+decl(get(files, "pair_tc5"), "inline const half* kMajor(")+"}\n"
+    host += "namespace tc5a {\n"+decl(tf, "inline CUtensorMap map3(")+decl(tf, "inline CUtensorMap map4(")+"}\n"
+    host += "namespace gin90 {\n"+block(get(files,"gin90"), "constexpr int C = 128, NQ = 512", ";")+"}\n"
+    host += "namespace fl90 {\n"
+    host += block(fl, "struct GateOut {") + "extern LF_TLS GateOut GATE_OUT;\n"
+    host += block(fl, "inline bool qhOn(", "\n")
+    host += block(fl, "struct PvHaccPlan {") + decl(fl,"inline PvHaccPlan pvHaccPlan(")
+    host += block(fl, "inline float pvHaccVScale(", "\n}")
+    host += """extern LF_TLS const uint8_t *V8T_BUF, *BLK32K_BUF;
+extern LF_TLS int V8T_L, V8T_T, BLK32K_L, BLK32K_T;
+extern LF_TLS bool V8T_ONLY, V8T_BIAST, BLK32K_ONLY, Q_COMPACT;
+"""
+    host += part(c, "inline int compactQEnv(", "inline uint8_t* v8tScratch(")
+    if "fl90::BIAST16" in s:
+        require("inline LF_TLS bool BIAST16 = false;" in c, "Unexpected transposed-bias flag")
+        host += "extern LF_TLS bool BIAST16;\n"
+        host += block(fl, "constexpr int BQ =", ";")
+        host += block(c, "inline bool biasT16Env()", "}")
+        host += block(fl, "inline bool approxExpAllowed()", "}")
+        host += block(fl, "inline bool biasT16Takes(", "\n}")
+    host += decl(c,"inline uint8_t* v8tScratch(")+"}\n"
+    # Match the trunk rounding and per-site dispatchers in the pinned main object.
+    for marker in ("inline int wRound16(", "inline bool kvRnd16On("):
+        if marker in c:
+            host += decl(c, marker)
+    host += part(go, "namespace gout90 {","#if LF_GIN90")
+    host += block(go, "constexpr int C = 128, R = 3,", ";")
+    host += block(go, "inline bool goutE8On(", "\n}") + decl(go, "inline std::pair<uint8_t*, float> packGoE8(")
+    host += block(s, "struct FuseGin {")+"extern LF_TLS FuseGin FUSE_GIN;\n"
+    host += layout+part(s,"struct ParamsGG {","#if LF_GIN90")
+    for marker in ("inline float qkvKShift(", "inline float qkvVShift("):
+        if marker in s:
+            host += decl(s, marker)
+    host += decl(s,"inline const half* foldZeroSumRows(")
+    if old_signature:
+        host += old_signature + ";\n"
+        head, count = re.subn(r",\s*int\s+RW\s*=\s*2\s*>", ", int RW>", head)
+        require(count==1,"Expected a final int RW = 2")
+    host += head+";\n"
+    # Private caches and lambda names keep old out-of-line copies out of the new launch path.
+    host += entry.replace("inline bool runGateGin(", "inline bool warp_stage_runGateGin(")
+    host += ghead+" { return warp_stage_runGateGin(gathered, Wout, ob, pair, n, q0, rows, tr); }\n}\n"
+    norm = s[:a] + "\n" + s[e:]
+    norm = norm.replace(layout,"").replace(entry,ghead+";\n")
+    clean = files.copy()
+    clean["af3/src/goutggin90.cuh"]=norm.encode()
+    return host, fp(clean)
+
+
+def gg_layout(s):
+    mark = s.index("struct ParamsGG {")
+    before = s.index("inline LF_TLS FuseGin FUSE_GIN;")+len("inline LF_TLS FuseGin FUSE_GIN;")
+    x=s[before:mark]
+    require("struct LayGG" in x and not re.search(r"(?m)^[ \t]*#|__device__|__global__",x), "Unknown GG layout")
+    return x
+
+
 STAGE_ROUTES = {
+    "tin": ("tin90","tin90",["run","run16"],["tin90K"]),
+    "gg": ("goutggin90","gout90",["runGateGin"],["goutgGin90K"]),
     "atomqkv": (
         "atomffn90ln",
         "affn90",
@@ -2684,6 +3456,8 @@ STAGE_ROUTES = {
         ["packAtomPairLogitsMMAK_H2", "atomAttentionMMA1WH2"],
     ),
     "tt16": ("tout90", "tout90", ["runGatedTin16_3WG"], ["toutgTin90K16_3WG"]),
+    "tok4": ("tok90", "tk90", ["runR4OneWave"], ["tok90R4_128ctaK"]),
+    "tok3vt": ("tok90", "tk90", ["launchR3Pv8t"], ["tok90R3_pv8tK"]),
     "tok3": ("tok90", "tk90", ["runR3OneWave"], ["tok90R3OneWaveK"]),
     "zy16all": ("denoisegemm90", "dgemm90", ["runF16OutZy", "runF16DownZy"], ZY16_ALL),
     "tok90": (
@@ -2702,6 +3476,7 @@ STAGE_ROUTES = {
     ),
     "flashd16": ("flash90", "fl90", ["streamRows16_D16_4x2"], ["streamRows16_D16_4x2K"]),
     "flash16x2": ("flash90", "fl90", ["streamRows16_4x2"], ["streamRows16_4x2K"]),
+    "flash8x3": ("flash90", "fl90", ["streamRows8_4x3"], ["streamRows8_4x3K"]),
     "flash16x3": ("flash90", "fl90", ["streamRows16_4x3"], ["streamRows16_4x3K"]),
     "flash16": ("flash90", "fl90", ["streamRows16_4x4"], ["streamRows16_4x4K"]),
     "flash8": ("flash90", "fl90", ["streamRows8_4x4"], ["streamRows8_4x4K"]),
@@ -2719,10 +3494,14 @@ STAGE_ROUTES = {
 
 def stage_dispatch(files, route):
     """Extract one complete out-of-line dispatch unit. Include edited host helpers, declare kernel dependencies."""
-    if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3"):
+    if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3"):
         return flash_expand(files, route)
-    if route in ("tok90", "tok3"):
-        return tok_expand(files, route == "tok3")
+    if route in ("tok90", "tok3", "tok3vt", "tok4"):
+        return tok_expand(files, route == "tok3", route == "tok3vt", route == "tok4")
+    if route == "tin":
+        return tin90_expand(files)
+    if route == "gg":
+        return gg_expand(files)
     if route == "qmix":
         return mix_expand(files)
     if route in ("zy16", "zy16all"):
@@ -2778,6 +3557,7 @@ using half = __half;
         src = src.replace("namespace " + ns + " {\n", "namespace " + ns + " {\n" + definition)
         src += decl("makeMap2D") + "int smCount();\nbool use522Ct(int);\n"
         src += block(s, "template <typename K, typename... A>\ninline void pdlLaunchCl2D", "\n}")
+        src += shared_zy_floor(s) + shared_zy_config(s)
         for suffix in ["2Wg", "1Wg", "2WgN64", "Tile"]:
             key = "launchFp8ZeroY" + suffix
             term = launch(key)
@@ -2812,7 +3592,7 @@ using half = __half;
         adjust(body, body.split("{", 1)[0].rstrip() + ";\n", key)
     src += "}\n"
     # Launch helpers must not coalesce with prior weak instantiations with different bodies or static guards.
-    src = re.sub(r"\b(launchFp8ZeroY(?:2WgN64|2Wg|1Wg|Tile)|zy8N96)\b", r"warp_stage_\1", src)
+    src = re.sub(r"\b(launchFp8ZeroY(?:2WgN64|2Wg|1Wg|Tile)|zy8N96|zyCl12On)\b", r"warp_stage_\1", src)
     sanitized = files.copy()
     sanitized["af3/src/" + n + ".cuh"] = normalized.encode()
     return src, fp(sanitized)
@@ -2935,6 +3715,62 @@ class ObjectBank:
         return dt, False
 
 
+def flash_bound_change(base, inp, route):
+    """Keep the original fingerprint rules except the one thread count in the active kernel."""
+    if route not in ("flash16x3", "flash8x3", "flash8", "flash16"):
+        return inp, None
+    n, _, (fun,), (k,) = STAGE_ROUTES[route]
+    previous = get(base, n)
+    current = get(inp, n)
+    a, b, _ = span(previous, k)
+    x, y, _ = span(current, k)
+    before, after = previous[a:b], current[x:y]
+    if before == after:
+        return inp, None
+    pattern = r"__launch_bounds__\((512|640), 1\)"
+    m, t = re.search(pattern, before), re.search(pattern, after)
+    require(m and t and m[1] != t[1] and after.replace(t[0], m[0], 1) == before,
+            "Only a 512/640 launch bound can change in a flash declaration")
+    # Require the known direct launch form. Other launch sites need a normal build.
+    launcher = block(current, "template <int LAST>\ninline void " + fun + "(", "\n}")
+    calls = re.findall(r"(?m)^[ \t]*trunkPdlLaunch<3>\(kernel, [^\n;]*?, dim3\((\d+)\), \w+, ps\);[ \t]*$", launcher)
+    require(calls and set(calls) == {t[1]} and len(calls) == launcher.count("trunkPdlLaunch")
+            == launcher.count("auto kernel = " + k + "<") == launcher.count(k + "<"),
+            "Each flash launcher must use the declared block size")
+    clean = inp.copy()
+    clean["af3/src/flash90.cuh"] = (current[:x] + before + current[y:]).encode()
+    return clean, (int(m[1]), int(t[1]), len(calls))
+
+
+def guarded_flash_host(host, count):
+    # A launcher may contain old, unselected specializations which expect another number of
+    # warps. Check the post-link function address BEFORE setting any attributes or launching.
+    guard = 'extern "C" void warp_check_block_size(const void *);\n'
+    s, found = re.subn(r"(?m)^([ \t]*auto kernel = streamRows\w+<[^;\n]+>;)[ \t]*$",
+                       r"\1\n    warp_check_block_size(reinterpret_cast<const void*>(kernel));", host)
+    require(found == count, "Missing launch-geometry check")
+    return guard + s
+
+
+def block_size_guard(wd, tc, keys):
+    """Build a CPU-only allow list for the renamed kernels in a block-size experiment."""
+    keys = sorted(keys)
+    require(keys and all(re.fullmatch(r"_Z\w+", k) for k in keys), "Unexpected kernel symbols")
+    code = ['#include <cstdio>', '#include <cstdlib>']
+    for i, key in enumerate(keys):
+        code.append(f'extern "C" void warp_candidate_{i}() asm("{key}");')
+    code.append('extern "C" void warp_check_block_size(const void *p) {')
+    for i in range(len(keys)):
+        code.append(f'  if (p == reinterpret_cast<const void*>(&warp_candidate_{i})) return;')
+    code += ['  std::fputs("warp-quick: block size changed. Rebuild with --focus for this variant or rebuild the whole family.\\n", stderr);',
+             '  std::exit(125);', '}']
+    f, obj = wd / "block-size.cc", wd / "block-size.o"
+    replace(f, "\n".join(code) + "\n")
+    call([tc.gxx, "-O2", "-fPIC", "-c", str(f), "-o", str(obj)], wd / "block-size.log")
+    require(set(keys) <= set(capture(["nm", "-u", str(obj)]).split()), "Incomplete block-size check")
+    return obj
+
+
 def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     if args.dispatcher in ("atomffn", "atomqkv"):
         return affn_list(base, inp, p0, exe, args, flags, wd, bank)
@@ -2944,6 +3780,11 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         return tin_list(base, inp, p0, exe, args, flags, wd, bank)
     route = args.dispatcher
     n, ns, functions, families = STAGE_ROUTES[route]
+    if route == "flash8":
+        _, old_decl, _, old = flash8_addition(get(base, n))
+        _, new_decl, _, new = flash8_addition(get(inp, n))
+        require(not old or old_decl == new_decl, "Existing BS83 declaration changed")
+        families = families + new
     if route in ("tok90", "flashd16"):
         _, prior, _, old = variant_block(get(base, n), route)
         _, declared, _, new = variant_block(get(inp, n), route)
@@ -2959,7 +3800,26 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     if route == "tok3":
         tok3_check(base, inp)
     baseline, checked = stage_dispatch(base, route)
-    host, updated = stage_dispatch(inp, route)
+    mix_bm = route == "qmix" and MIX_BM_HEAD in get(inp,n)
+    mix_bridge = mix_bm and MIX_BM_HEAD not in get(base,n)
+    if mix_bridge:
+        host, updated = mix_expand(inp,bridge=True)
+        log("Extended QKVG test. Mapping the original launcher to the three BM choices with a private kernel ABI.")
+    else:
+        host, updated = stage_dispatch(inp, route)
+    gg_bridge = False
+    if route == "gg" and args.new_only and gg_changed(base, inp):
+        require(not args.focus, "Use --new-only without --focus for a GG ABI comparison")
+        sig, assertions = gg_compatibility(get(base,n),get(inp,n))
+        host, updated = gg_expand(inp,sig)
+        host += "\nnamespace gout90 {\n" + assertions + "}\n"
+        log("Using the original two-group kernels as controls. Only explicit three-group calls use the edited body.")
+        gg_bridge = True
+    clean_input, bounds = flash_bound_change(base, inp, route)
+    if bounds:
+        _, updated = stage_dispatch(clean_input, route)
+        host = guarded_flash_host(host, bounds[2])
+        log(f"Changed block size {bounds[0]} -> {bounds[1]}. Only rebuilt variants can execute in this dispatcher.")
     require(
         checked == updated,
         "Changes outside the supported dispatchers, launch helpers or kernel bodies. Use a fresh base.",
@@ -2967,6 +3827,10 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     s = get(inp, n)
     orig = get(base, n)
     changed = {k for k in families if k + "(" not in orig or kernel(s, k) != kernel(orig, k)}
+    if route == "gg" and gg_changed(base,inp):
+        changed.add("goutgGin90K")
+    if route == "flash8":
+        s, orig = flash8_addition(s)[0], flash8_addition(orig)[0]
     require(
         re.findall(r"(?m)^[ \t]*#[ \t]*(?:define|undef|include|line)\b.*", s)
         == re.findall(r"(?m)^[ \t]*#[ \t]*(?:define|undef|include|line)\b.*", orig),
@@ -2992,10 +3856,10 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     for fn in functions:
         prefix = f"_ZN{len(ns)}{ns}{len(fn)}{fn}E"
         if route == "qmix":
-            prefix = prefix[:-1] + "ILi4EEE"
+            prefix = prefix[:-1] + ("ILi" if mix_bm and not mix_bridge else "ILi4EEE")
         if route == "tok3":
             prefix = prefix[:-1] + "ILi7EEE"
-        if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3"):
+        if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3"):
             names = {
                 prefix[:-1]
                 + "ILi"
@@ -3007,8 +3871,12 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
             require(names <= strong, "Missing LAST specializations")
         else:
             names = {k for k in strong if k.startswith(prefix)}
+        count = 4 if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3") else 1
+        if mix_bm and not mix_bridge:
+            count = len(MIX_BM_CHOICES)
+            require(all(any(z.startswith(prefix+f"{st}ELi{bm}EEE")for z in names) for st,bm in MIX_BM_CHOICES), "Missing mixed dispatcher")
         require(
-            len(names) == (4 if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3") else 1)
+            len(names) == count
             and names <= weak,
             "The split does not provide an overridable "
             + fn
@@ -3039,6 +3907,20 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         selected |= query(labels, args.focus)
     if not args.list and body and not selected:
         raise ValueError("Body edits omitted. Use --focus for a changed variant or remove --new-only.")
+    if route == "tin":
+        tin90_state(obj,p0)
+    if route == "gg":
+        gg_state(obj,p0)
+        if gg_bridge:
+            targets={"goutgGin90K<true,true,gout90::"+pt+",true,true,"+dyn+",true,true,3>"
+                     for pt,dyn in [("ParamsGG","false"),("ParamsGGE","false"),("ParamsGGE","true")]}
+            old_labels = {signature(x) for v in gather_specs(p0,active).values() for x in v}
+            require(missing and missing<=targets and labels==old_labels|missing and selected==missing,
+                    "Unrecognized GG controls or new kernel set")
+            body=selected
+        elif gg_changed(base,inp):
+            gg_compatibility(get(base,n),get(inp,n))
+            require(labels==selected,"A full GG layout edit must rebuild the complete family")
     require(changed <= {v.split("<")[0] for v in labels}, "Unreferenced kernel family edited")
     untouched = sorted(body - selected)
     log(
@@ -3054,6 +3936,10 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         inp, active, {k: [v for v in vv if signature(v) in selected] for k, vv in specs.items()}
     )
     require(set(group) == selected and selected.isdisjoint(untouched), "Unresolved launcher kernels")
+    if mix_bridge:
+        require(missing == labels and selected == labels and not untouched and len(labels)>0, "Inconsistent mixed layouts")
+        group={label:(re.sub(r"\bMixP\b",MIX_ALIAS,code),bind) for label,(code,bind) in group.items()}
+        require(all("struct "+MIX_ALIAS+" {" in code for code,bind in group.values()),"Missing isolated mixed parameters")
     meta = dict(
         route=route,
         dispatchers=keys,
@@ -3066,6 +3952,15 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         new=sorted(missing),
         ignored_edits=untouched,
     )
+    if route=="gg":
+        meta["gg_frozen_control"] = gg_bridge
+    if mix_bm:
+        meta["mixed_templates"]=MIX_BM_CHOICES
+        meta["mixed_bridge"]=mix_bridge
+    if bounds:
+        require("warp_check_block_size" in capture(["nm", "-u", str(obj)]).split(), "Lost CPU guard")
+        meta["block_size_change"] = list(bounds[:2])
+        meta["blocked_old_variants"] = untouched
     if not selected and baseline == host:
         log("Driver unchanged. This control uses the prior kernels.")
     return obj, group, resources, meta
@@ -3086,7 +3981,11 @@ def stage_refs(exe, dispatch, aliases):
     keys = set(dispatch["dispatchers"])
     require(keys <= strong, "Host dispatch override lost during link")
     starts = [a for a, n, k in funcs]
-    names = sorted(keys | set(aliases.values()) | {"warp_stage_"})
+    callers = set()
+    if dispatch["route"] == "tok3vt":
+        callers = {k for a, n, k in funcs if k.startswith("_ZN4tk9012runR3OneWaveILi7EEE")}
+        require(len(callers) == 1, "Missing or ambiguous seven-tile caller")
+    names = sorted(keys | set(aliases.values()) | {"warp_stage_"} | callers)
     registered = set()
     edges = {}
     with sp.Popen(["readelf", "-rW", str(exe)], stdout=sp.PIPE) as proc:
@@ -3101,6 +4000,7 @@ def stage_refs(exe, dispatch, aliases):
         name = t[4]
         if (
             name not in keys
+            and name not in callers
             and name not in aliases.values()
             and not (name.startswith(("_ZN", "_ZZN", "_ZZZN")) and "warp_stage_" in name)
         ):
@@ -3126,6 +4026,10 @@ def stage_refs(exe, dispatch, aliases):
         if len(group) > 1:
             for name in group:
                 edges.setdefault(name, set()).update(group - {name})
+    if callers:
+        require(all(callers <= edges.get(key, set()) for key in keys), "Seven-tile launcher is not linked to the V-transposed path")
+        require(all(any("4tk903runI" in c for c in edges.get(k, set())) for k in callers), "No caller for seven-tile launcher")
+        dispatch["parent_callers"] = {k: sorted(edges[k]) for k in callers}
     for key in keys:
         require(
             edges.get(key)
@@ -3134,8 +4038,11 @@ def stage_refs(exe, dispatch, aliases):
                 or "upsw90" in k
                 or "4fl904runR" in k
                 or "4tk903runI" in k
+                or k in callers
                 or (dispatch["route"] == "atompl" and ("prepareEncoder" in k or "prepareDecoder" in k))
                 or (dispatch["route"] in ("atomffn", "atomqkv") and "crossAttentionBlockT" in k)
+                or (dispatch["route"] == "tin" and k.startswith(("_Z8triangleI6__half", "_ZZ8triangleI6__half")))
+                or (dispatch["route"] == "gg" and k.startswith("_ZN6gout903runE"))
                 or (dispatch["route"] == "tt16" and k.startswith("_ZN6tout9013runGatedTin16E"))
                 for k in edges[key]
             ),
@@ -3170,12 +4077,19 @@ def relink(args):
         require(shutil.which("c++filt"), "Missing c++filt")
     else:
         specs = gather_specs(p0, SP_RECIPES)
+        weak = flash_pinned_stubs(p0, specs) if args.flashk else gt_pinned_stubs(p0, specs)
+        if args.flashk:
+            specs = {"flash90K": [z for z in specs["flash90K"] if signature(z) in weak]}
         offered = {signature(v) for vv in specs.values() for v in vv}
-        requested = args.focus + profile_variants(offered, args.from_profile)
+        # A gate transplant needs a private launcher relocation pass. Preserve the
+        # previous scope of profile-only relinks even when the log contains gates.
+        gate_focus = any(v.replace(" ", "").split("<")[0] in GT_KERNELS for v in args.focus)
+        profile_scope = {v for v in offered if (v.split("<")[0] in GT_KERNELS) == gate_focus}
+        requested = args.focus + profile_variants(profile_scope, args.from_profile)
         if args.list:
             describe(None, query(offered, requested) if requested else offered)
             log(
-                "Only the listed external specializations can be replaced. All others stay at the original split."
+                "Only the listed specializations can be replaced. All others stay at the original split."
             )
             return
         require(requested, "--relink requires --focus or --from-profile. Preview with --list.")
@@ -3210,6 +4124,7 @@ def relink(args):
             )
     bank = ObjectBank(dest if args.object_cache else None)
     flags = Toolchain.detect()
+    toolkit = split_toolkit_check(flags, p0) if not args.list else None
     if not args.dispatcher:
         group = body_jobs(
             inp, SP_RECIPES, {k: [v for v in vv if signature(v) in selected] for k, vv in specs.items()}
@@ -3220,6 +4135,8 @@ def relink(args):
         return {k for k in capture(["nm", "-u", str(path)]).split() if k.startswith("_Z")}
 
     known = undef(p0)
+    gates = {weak[label] for label in selected if label in weak} if not args.dispatcher else set()
+    known |= gates
 
     def check_base():
         return {str(p.relative_to(root)): sha(p) for p in base_objs + [exe]}
@@ -3259,11 +4176,21 @@ def relink(args):
             "flashd16",
             "flash16x2",
             "flash16x3",
+            "flash8x3",
             "tok90",
             "tok3",
+            "tok3vt",
+            "tok4",
         )
+        proj = not args.dispatcher and any(k.split('<')[0] in GT_KERNELS for k in group)
+        if args.flashk:
+            require(gates and len(gates) == len(group), "Select only resident flash90K kernels")
+            shared_ovf = True
+        if proj:
+            require(all(k.split('<')[0] in GT_KERNELS for k in group), 'Keep gate projections in a separate relink run')
+            shared_ovf = True
         tags = [bind for code, bind in group.values() if bind and shared_ovf]
-        if tags and args.dispatcher not in ("tok90", "tok3"):
+        if tags and args.dispatcher not in ("tok90", "tok3", "tok3vt", "tok4"):
             require(
                 all(
                     "qb_ptr.mask" not in code and "qb_ptr.peak" not in code for code, bind in group.values()
@@ -3324,18 +4251,32 @@ def relink(args):
         with ThreadPoolExecutor(args.jobs) as pool:
             startup = (
                 pool.submit(
-                    split_flag_driver, wd, p0, flags, tags, inp, args.dispatcher in ("tok90", "tok3")
+                    split_flag_driver, wd, p0, flags, tags, inp, args.dispatcher in ("tok90", "tok3", "tok3vt", "tok4")
                 )
                 if tags
                 else None
             )
+            prior_job = None if dispatch else pool.submit(resource_table, exe)
             builds = pool.map(compile_one, sorted(group.items()))
             pairs = list(builds)
+            if prior_job is not None:
+                prior = prior_job.result()
+            for _, item in pairs:
+                ref = item["old"]
+                if not dispatch:
+                    require(ref in prior, "Original kernel missing from split " + item["label"])
+                check_parameter_bank(item["label"], prior.get(ref), item["resources"])
             if startup:
-                objs = startup.result() + objs[1:]
+                extra = startup.result()
+                if proj or args.flashk:
+                    init, driver = extra
+                    objs = [p0, init] + objs[1:]
+                else:
+                    objs = extra + objs[1:]
+            if startup and not (proj or args.flashk):
                 dispatch["shared_flags"] = ["LF_FL_PVOVF"] + (
                     ["TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"]
-                    if args.dispatcher in ("tok90", "tok3")
+                    if args.dispatcher in ("tok90", "tok3", "tok3vt", "tok4")
                     else []
                 )
                 log("Bound split overflow flag. This test binary needs exactly one visible GPU.")
@@ -3348,7 +4289,10 @@ def relink(args):
         replace(rules, "".join(a + " " + b + "\n" for a, b in new.items()))
         # Only unresolved references in a copy change. Every original registration
         # and fatbinary, including the unused implementations, stays intact.
-        if new:
+        if gates:
+            require(gates.issubset(new), 'Gate specialization changed')
+            route_gt_calls(wd, driver, {a:b for a,b in new.items() if a not in gates}, {a:new[a] for a in gates}, drv, args.flashk)
+        elif new:
             call(["objcopy", "--redefine-syms=" + str(rules), str(driver), str(drv)], wd / "copy.log")
         else:
             drv = driver
@@ -3367,6 +4311,8 @@ def relink(args):
             unresolved |= undef(main)
         require(unresolved == (known - set(new)) | set(new.values()), "Unexpected driver reference change")
         rows = [drv, *(objs if dispatch else objs[1:]), *[p for p, v in pairs]]
+        if dispatch and dispatch.get("block_size_change"):
+            rows.append(block_size_guard(wd, flags, new.values()))
         out = wd / "linked"
         link_time = call(
             [
@@ -3408,9 +4354,22 @@ def relink(args):
                 require(v["old"] in resources, "Original 3WG control missing")
             v["original_resources"] = resources.get(v["old"])
             v["host_references"] = calls[v["new"]]
-        if args.verify:
-            if not dispatch:
-                prior = resource_table(exe)
+        if proj:
+            if tags:
+                log('Bound split overflow flag. This test binary needs exactly one visible GPU.')
+            for v in report:
+                require(set(v['host_references']) == {GT_LAUNCHER}, 'Unexpected gate caller')
+                v['in_main'] = v['old'] in gates
+                v['bound_pv_flag'] = bool(tags)
+        if args.flashk:
+            require(tags and len(tags) == len(report), "Missing flash overflow flag binding")
+            log("Bound split overflow flag. This test binary needs exactly one visible GPU.")
+            for v in report:
+                require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
+                        "Unexpected flash90K caller")
+                v["in_main"] = v["old"] in gates
+                v["bound_pv_flag"] = True
+        if args.verify or proj or args.flashk:
             require(
                 resources == {**prior, **{v["new"]: v["resources"] for v in report}},
                 "Baseline kernel inventory changed",
@@ -3429,12 +4388,13 @@ def relink(args):
             source_fingerprint=fp(inp),
             selected=report,
             toolchain=flags.identity,
+            cuda_toolkit=toolkit,
             compile_seconds=dt,
             link_seconds=link_time,
             linked_seconds=linked,
             sha256=verified_hash,
             variants=len(resources),
-            inventory=bool(args.verify),
+            inventory=bool(args.verify or proj or args.flashk),
         )
         if dispatch:
             stats.update(mode="dispatcher experiment", dispatcher=dispatch)
@@ -3532,7 +4492,7 @@ def main():
     ap.add_argument(
         "--dispatcher",
         choices=sorted(STAGE_ROUTES),
-        help="With --relink, replace 64-row atom FFN (atomffn) or FFN plus QKV (atomqkv), atom attention and its paired logit packer (atompl), 16-bit triangle output/input (tt16), token attention (tok90 for run2x2, tok3 for runR3OneWave<7>), 4x4 attention (flash16, flash8), 4x2 and 4x3 attention (flash16x2, flash16x3), D16 attention (flashd16), mixed QKVG (qmix), FP16 OUT/DOWN (zy16 for short shapes, zy16all for all OUT/DOWN ZeroY shapes), FP8 OUT/DOWN (zy8) or UP (up8) host dispatcher plus its new and changed template variants. Writes cf-af3-dispatch.",
+        help="With --relink, replace incoming triangle projections (tin), 64-row atom FFN (atomffn) or FFN plus QKV (atomqkv), atom attention and its paired logit packer (atompl), 16-bit triangle output/input (tt16), token attention (tok90 for run2x2, tok3 for runR3OneWave<7>, tok3vt for launchR3Pv8t, tok4 for body-only edits to tok90R4_128ctaK), 4x4 attention (flash16, flash8), 4x2 and 4x3 attention (flash16x2, flash16x3, flash8x3; changed 512 or 640 thread count requires matching launch and only rebuilt variants may run), D16 attention (flashd16), mixed QKVG (qmix), FP16 OUT/DOWN (zy16 for short shapes, zy16all for all OUT/DOWN ZeroY shapes), FP8 OUT/DOWN (zy8) or UP (up8) host dispatcher plus its new and changed template variants. Writes cf-af3-dispatch.",
     )
     ap.add_argument(
         "--new-only",
@@ -3554,7 +4514,11 @@ def main():
         action="store_true",
         help="With --probe, print PIN and the compiler symbol for every probed template. Select known device-global users only. Review before merging into a split pin file.",
     )
+    ap.add_argument("--flashk", action="store_true",
+                    help="With --relink, select only in-main short flash90K templates via --focus or --from-profile. Requires one visible GPU when running. The host launcher is unchanged.")
     args = ap.parse_args()
+    if args.flashk and (not args.relink or args.dispatcher):
+        ap.error("--flashk requires --relink without --dispatcher")
     if (args.gold or args.object_cache) and not args.relink:
         ap.error("--gold and --object-cache are for --relink only")
     if args.gold and not shutil.which("ld.gold"):

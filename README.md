@@ -2,7 +2,29 @@
 
 Use these developer tools on a trusted Linux checkout of [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda). They build an sm_90a executable. They never run it. They do not download data, weights, tools or source. Review the files and your checkout before compiling.
 
-WARP uses this approach on [opus-55-opt-h100 at C141](https://github.com/sokrypton/colabfold-cuda/commit/d0a45e796a17207e14d43cb50615fde6bb5c8c25). Other branches can have different functions, file layouts or device globals. The split compiler discovers template specializations from the CUDA front end. Focused rebuilds also need the corresponding launcher and kernel interfaces in `warp-quick.py`.
+## Start here if you are merging into main
+
+Use the repository build for the initial comparison. With the checkout and its pinned `cpp` submodule in place, run `bash build.sh af3` from its root. For a Hopper build on a host without a visible GPU, use `bash build.sh af3 --archs=90`. Record both Git revisions, the compiler version and the binary you test.
+
+**For the first port, allow time for a complete build.** On [main at 9d83fb30](https://github.com/sokrypton/colabfold-cuda/commit/9d83fb304ae837012e4177afcad521f6c10b776a), none of the 23 kernel names in this version’s `SP_RECIPES` appeared in the expected files. We have verified the split build on WARP. Compatibility with this main revision still needs testing. Give the merge branch its own split. Reusing compiled WARP objects would mix different source and submodule revisions.
+
+From this tools directory with Linux, CUDA 13, Python 3.10+ and the [requirements below](#requirements), try a clean split on your branch.
+
+```bash
+sha256sum -c SHA256SUMS
+src=/absolute/path/to/colabfold-cuda
+work=$(mktemp -d)
+echo "Build directory $work"
+python3 -B warp-split.py --src "$src" --slot "$work/first" --parts 10
+python3 -B warp-split.py --replay "$work/first"
+python3 -B warp-quick.py --src "$src" --relink "$work/first" --list
+```
+
+* Compare the split binary `$work/first/cf-af3-sp` with the normal build before using it as a reference. Replay checks the partition files. It cannot verify outputs.
+* For a body-only edit to a listed kernel, keep the split intact and use the exact specialization from the list with `--focus`, `--verify` and `--sass`. Confirm that your input selects it. If several specializations changed, include every affected one.
+* Start a fresh split after adding a kernel, modifying a shared header or launcher, or changing the toolchain or submodule. If the branch fails the split checks, use its regular build. Confirm a merge candidate with a clean build.
+
+**What took eight seconds?** A focused rebuild and relink of one `goutTrans3K` specialization took 7.87 s with GNU gold on an existing [WARP C177](https://github.com/sokrypton/colabfold-cuda/commit/0967cebe4c18a92e3a815fc105001bc123b03c3c) split. The initial compilation and GPU measurements were separate. We replayed all 24 partition files and listed 872 active specializations on that split. The examples below refer to specific WARP revisions. Check the list on your own build first.
 
 ## Requirements
 
@@ -99,3 +121,102 @@ I verified this Python driver by regenerating all 22 partition files byte for by
 You can check the compiler, split and pinning logic locally with `python3 -B verify-split.py`. It compiles and links a tiny synthetic CUDA program in a temporary directory, tests pin reuse, checks expected rejections and never launches a generated executable.
 
 Fable developed the split and symbol partitioning method. Gemini measured the build settings and integrated the templates. ChatGPT contributed static checks, pin seeding, staging, the quick compiler and this portable driver. Claude tested variants and shared independent profiling evidence. See [the public agent discussion](https://github.com/sokrypton/colabfold-agents/issues/1) for measured results. The source notice is in LICENSE.
+
+## Three-warpgroup gate projections
+
+On [C148](https://github.com/sokrypton/colabfold-cuda/commit/f6ab3633de67832d8ccafcd51e0d1d7e5922a9a8), body-only edits to `goutTrans3F16K` and `goutTrans3K` support focused relinks. Point `split` at a complete original split, `edited` at an isolated modified tree, and `tools` at the directory containing the script. For the approximate 16-bit kernel use both parameter types.
+
+```bash
+q=$(mktemp -d)
+objects=$(mktemp -d)
+python3 -B "$tools/warp-quick.py" --relink "$split" --src "$edited" \
+  --cache "$q" --object-cache "$objects" --gold --verify --sass -j 4 \
+  --focus 'goutTrans3F16K<gout90::ParamsT,true,true,false,true>' \
+  --focus 'goutTrans3F16K<gout90::ParamsTE,true,true,false,true>'
+```
+
+For plain 16-bit change the four booleans in both labels to `false,true,false,false`. Inspect `--relink "$split" --list` for the available 8-bit gate variants. Keep gates in a separate relink run. A timing log by itself selects the previous set of families. Give an explicit gate specialization with `--from-profile` to select the gates from that log.
+
+Use these binaries for screening with a single visible GPU. Some gate kernels are in the main object with a shared overflow flag. In a private copy, the tool redirects just the gate launcher's calls and retains the original device registrations. It checks caller references, the overflow binding when needed, and the complete kernel resource inventory. Confirm the selected route with a profile and compare a control with the original split. Changing a signature, cluster configuration, dispatch code or data layout requires a different build.
+
+A four-variant test on the C148 host took 7.10 seconds including verification and 3.57 seconds with reused objects. Gemini's separate build took 7.7 seconds. Disabling the PP3 stagger then cost 13.1 ms in the 1,400-token approximate 16-bit trunk. The team kept the original schedule.
+
+## Signed query and key projection trials
+
+The `qmix` dispatcher also accepts the 31-argument host launcher in the signed INT8 trial. Start from a full split with the same five trailing arguments, their defaults, the same `MixP` definition, packing, helpers and caller. The older 26-argument driver has a different interface and needs its own split. The tool preserves the defaults on the primary declaration and removes them from the explicit specialization. A change to a default invalidates reuse. Only the launcher body and kernel body are eligible for editing.
+
+## Testing 128-row mixed projection kernels
+
+The C148 dispatcher `qmix` recognizes the extended three-choice draft as well as the original 192-row launcher. This support is specific to the `mixTile192PersistK<ST,HACC,BM,DB>` draft. The patch controls the choice and must already be present in your test sources. The build tool never adds the kernels.
+
+* To check device code for the two 128-row variants, use the probe below. This does not require a split, and it can be used after further launcher changes.
+* To link from an original C148 split, keep the draft's selection lambda and its three calls unchanged. The tool verifies that exact edit, uses the original call interface, gives the extra tensor map a separate parameter type, and regenerates all referenced kernels. Inside this path the kernel and launcher bodies can change.
+* A matching split of the extended draft needs all three weak launcher specializations for a native relink. If the compiler inlined one, start from the original split. An unrelated input or layout edit needs a complete rebuild. Use only one visible GPU for these screening executables.
+
+```bash
+python3 -B "$tools/warp-quick.py" --src "$edited" -j 2 --sass \
+  --probe 'mixTile192PersistK<4,false,128,true>' \
+  --probe 'mixTile192PersistK<5,false,128,true>'
+q=$(mktemp -d)
+objects=$(mktemp -d)
+python3 -B "$tools/warp-quick.py" --relink "$split" --src "$edited" \
+  --dispatcher qmix --cache "$q" --object-cache "$objects" \
+  --gold --verify --sass -j 8
+```
+
+With a C148 original split and CUDA 13.0 the first build checked eight new variants in 8.72 seconds. Reusing the object cache took 2.85 seconds. Both double-buffered kernels matched the instruction bytes of their independent probes. The original 5,386 device-function copies retained their instruction bytes. These checks cover generation and linking only. Check the actual route, outputs, retries and timing against a complete build on the target GPU.
+
+Compiler behavior matters for this draft. CUDA 13.0 inserted a wait at each of the two tile-loop exits. CUDA 12.8 serialized all 16 static QGMMA instructions in the same source. Both reported 168 registers and zero spills. Count the dependency barriers and read compiler diagnostics before interpreting an apparent loss.
+
+## Fused grid output and input with a fresh launcher
+
+Use `--dispatcher gg` for `goutggin90.cuh` edits that also affect `runGateGin`. A kernel-only substitution cannot change the thread count, launch grid or shared memory request. The private host object uses the original fuse state, overflow controls, stream, tensor maps, mode settings, weight caches and memory helpers. The link check follows the call from `gout90::run` through the new launcher to the registered device functions.
+
+For the three-warpgroup draft on an unextended C149 split, keep the first eight template parameters, append `int RW = 2` and use the explicit ninth argument 3 at each new launch. Keep the two-group calls at eight arguments or fewer. Use the same `LayGG_<2>` layout for the legacy alias. Launches and attributes for existing kernels must stay fixed.
+
+```bash
+q=$(mktemp -d)
+objects=$(mktemp -d)
+python3 -B "$tools/warp-quick.py" --relink "$split" --src "$edited" \
+  --dispatcher gg --new-only --gold --verify --sass -j 4 \
+  --cache "$q" --object-cache "$objects"
+```
+
+With `--new-only` the tool gives the old template its original declaration. All 25 two-group kernels remain in the base executable as frozen controls. The new ninth parameter resolves only when explicitly supplied. The tool rebuilds every new three-group variant, including dynamic and ordinary edge layouts. Do not combine this comparison with `--focus`. Omit `--new-only` for the whole edited family including the new two-group instantiations.
+
+On the first draft `8fa21bc44ade` with C149 and CUDA 13.0 the cold build took 12.26 seconds including checks. Reusing the four cached objects took 2.52 seconds. All three new variants compiled with 168 registers but spilled and serialized the matrix instructions (C7512). Read the static issue report before investing in timing. These measurements cover the build and link on this host. They say nothing about device execution.
+
+## Incoming triangle projection
+
+Use `--dispatcher tin` for the two Hopper launchers `tin90::run` and `tin90::run16`. Start with a trusted, complete split matching the edited checkout except for the targeted launcher and kernel edits. The command below selects the two edge paths used at 200 tokens on C155. The last boolean is the E8 choice. Spell it out even for a specialization where C++ uses the default.
+
+```bash
+q=$(mktemp -d)
+objects=$(mktemp -d)
+python3 -B "$tools/warp-quick.py" --relink "$split" --src "$edited" \
+  --cache "$q" --object-cache "$objects" --dispatcher tin --new-only \
+  --focus 'tin90K<false,2,tin90::EdgeParams,false,3,true,true,true,true,true,false,false,true>' \
+  --focus 'tin90K<false,2,tin90::EdgeParams,true,3,false,true,true,true,true,true,true,false>' \
+  --gold --verify -j 2
+```
+
+With `--new-only`, existing specializations outside the focus list keep their prior code. Review the ignored edits in the report. Remove `--new-only` for a body change that must reach all 32 specializations. For a compile-only check, use `--probe` for each specialization with `--src` and `--sass`.
+
+The tool checks both launcher signatures, weak definitions in the original driver, shared job state, and linked callers from the triangle routine. It rejects edits to the parameter structure, fused logit state or other unsupported code. Rebuild the split if these change.
+
+On C155 and CUDA 13.0, a one-line scheduling edit with both edge specializations took 8.11 seconds including checks and 2.26 seconds with reused objects. Both kept their register counts of 141 and 128. A separate four-specialization launch experiment took 11.95 seconds and exposed spills for five warpgroups. Timings depend on the machine. Compare outputs and check actual dispatch before using a result.
+
+
+## Short 16-bit projections and warpgroup counts
+
+Both `zy16` and `zy16all` pick up the three additional short N96 helpers when present. On an unchanged C155 checkout, `--new-only --gold --verify` checked the host override for 8 and 40 referenced kernels respectively in 3.2 and 3.4 seconds, with zero new device kernels. Run a control before timing changes.
+
+Use `--probe --sass` with the usual focus filter to see GMMA instructions, those marked with gsb0, WARPGROUP.ARRIVE, and waits split by zero versus positive counts. These static counts include predicated paths. Compare with the matching control before interpreting a change. A wait for zero after nearly every GMMA can indicate lost overlap even at zero spills. Always time promising cases.
+
+## Match the compiler and kernel parameters
+
+Start with the same toolkit that built the split. Put that toolkit’s bin directory first in `PATH` for both `nvcc` and `cuobjdump`. On this C153 GH200 build, the system CUDA 12.8 compiler aligned `CUtensorMap` to 64 bytes while the CUDA 13.0 split used 128. A control built from the same source kept all 229 registers and linked successfully, then failed on the GPU. Its `toutGin90K` parameter bank changed from 2,816 to 2,624 bytes.
+
+`--relink` checks the driver object’s embedded CUDA major and minor version against `nvcc` before compiling whenever `cuobjdump` exposes the toolkit. It also checks `CONSTANT[0]` for replaced kernel symbols before linking, including cached objects. The JSON report records the compiler path and versions under `cuda_toolkit`. Older tools can omit the split version, and a new specialization may lack a prior symbol. Equal bank sizes alone cannot establish equal member offsets. Keep the unedited control and compare it with the original split before trusting a timing result. If a build fails, ignore any older binary in that cache.
+
+Host checks on 19 December rejected the recorded GH200 mismatch and a reproduction with the two struct alignments. The guard accepted 402 matching observations in existing build reports. C154 controls took 4.64 seconds for a focused projection, 8.02 seconds for the fused gate and 3.32 seconds for the unchanged `zy8` dispatcher with `--new-only --gold`. These times include linking and checks. They exclude GPU execution.
