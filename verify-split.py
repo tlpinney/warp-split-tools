@@ -34,6 +34,27 @@ def check_flash_tags():
     print("Flash slice checks passed")
 
 
+def check_token_epilogues():
+    """Only token launchers that call the runtime predicate need its declaration."""
+    quick = here / "warp-quick.py"
+    if not quick.is_file():
+        return
+    declare = runpy.run_path(str(quick))["tok_epi_decl"]
+    body = "p.halfEpi = tokH2EpiOn();"
+    decl = "inline bool tokH2EpiOn() {\n  return true;\n}\n"
+    if declare(decl, body) != "bool tokH2EpiOn();\n" or declare(decl, "") or declare("", ""):
+        raise RuntimeError("The token epilogue predicate was not bound to the original build")
+    for source in ("", decl + decl, decl.replace("bool", "int"), decl.replace("()", "(int mode)")):
+        try:
+            declare(source, body)
+        except ValueError as exc:
+            if "epilogue predicate" in str(exc):
+                continue
+            raise
+        raise RuntimeError("Unexpected token epilogue declaration accepted")
+    print("Token epilogue checks passed")
+
+
 def check_registration_tail(base, tmp):
     """Truncate a private copy around a device-global kernel and compare the assignments."""
     v = runpy.run_path(str(script))
@@ -87,6 +108,7 @@ def call(*args, expected=True):
 
 def test():
     check_flash_tags()
+    check_token_epilogues()
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
         src = tmp / "input"

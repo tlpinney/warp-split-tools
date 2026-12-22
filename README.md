@@ -51,6 +51,20 @@ python3 -B warp-quick.py "${args[@]}" --dispatcher flash8 --new-only --verify --
 
 Check the output for two selected specializations. On CUDA 13.0 each single-orientation rebuild and link took about six seconds after listing. Both used 96 registers. These times measure compilation and linking only.
 
+### Relink a token attention kernel on C217
+
+WARP’s Gemini found that the focused token build on [C217](https://github.com/sokrypton/colabfold-cuda/commit/40361a7ef36743a8c3804d2c607b710198c1972f) failed with an undefined `tokH2EpiOn`. The updated launcher uses the predicate in the original build, preserving the approximation setting and retry behavior.
+
+Using the same `args` array, list the available variants and pick the specialization that appears in your profile. This example selects one of the 32 variants whose names start with `tok90_7wg600K`.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher tok90 --list
+python3 -B warp-quick.py "${args[@]}" --dispatcher tok90 --verify --sass \
+  --focus 'tok90_7wg600K<true,64,true,1,true>'
+```
+
+With a fresh cache on CUDA 13.0, single-variant checks took 6.6 seconds for `tok90`, 5.8 for `tok4` and 5.6 for each of `tok3` and `tok3vt`. The times cover compilation, linking and static inspection. These checks do not run the executable.
+
 ### Relink a short attention kernel
 
 Use `--flashk` for body edits to a short `flash90K` specialization in the main split object. The CUDA grid, launch code, template parameters, shared memory size and `Params` layout must stay fixed. This example starts from the same C209 split, uses a fresh cache and targets the 400-token, 16-bit level 2 occupancy check and kernel. Run it from the tools directory.

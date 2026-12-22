@@ -2457,6 +2457,14 @@ def tok3_check(base, inp):
     )
 
 
+def tok_epi_decl(s, fun):
+    """Use the original split's runtime predicate for the selected token launcher."""
+    if "tokH2EpiOn(" not in fun:
+        return ""
+    require(s.count("inline bool tokH2EpiOn() {") == 1, "Unknown token epilogue predicate")
+    return "bool tokH2EpiOn();\n"
+
+
 def tok_expand(files, short=False, vt=False, r4=False):
     s = get(files, "tok90")
     c = get(files, "common")
@@ -2518,6 +2526,7 @@ def tok_expand(files, short=False, vt=False, r4=False):
                 "Unsupported R4 layout")
         src += s[la:j].rstrip() + ";\n"
         fun = block(s, "inline void runR4OneWave(", "\n}")
+        src += tok_epi_decl(s, fun)
         proto = fun.split("{",1)[0].removeprefix("inline ").rstrip()
         require(s.count(fun) == 1 and proto.count("(") == 1, "Unknown R4 dispatcher")
         src += fun.replace("inline void runR4OneWave(", "inline void warp_stage_runR4OneWave(",1)
@@ -2535,9 +2544,7 @@ def tok_expand(files, short=False, vt=False, r4=False):
         fun = block(s, "inline void " + name + "(", "\n}")
         proto = fun.split("{", 1)[0].removeprefix("inline ").rstrip()
         require(h + fun in s and s.count(fun) == 1 and proto.count("(") == 1, "Unknown short dispatcher")
-        if "tokH2EpiOn(" in fun:
-            require(s.count("inline bool tokH2EpiOn() {") == 1, "Unknown token epilogue predicate")
-            src += "bool tokH2EpiOn();\n"
+        src += tok_epi_decl(s, fun)
         if "tok90R400_128ctaK" in fun:
             # This dispatcher edits the R3 templates only. Keep the 400-token kernel in the base.
             signature = "__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p)"
@@ -2584,6 +2591,7 @@ def tok_expand(files, short=False, vt=False, r4=False):
     s, declared, _, _ = variant_block(s, "tok90")
     src += tok_host_declarations(declared)
     fun = block(s, "inline void run2x2(", "\n}")
+    src += tok_epi_decl(s, fun)
     decl = fun.split("{", 1)[0].removeprefix("inline ")
     src += (
         fun.replace("inline void run2x2(", "inline void warp_stage_run2x2(")
