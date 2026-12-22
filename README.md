@@ -174,6 +174,25 @@ python3 -B warp-split.py --replay "$work/first"
 
 Ten side parts plus the main unit worked well on our 16-thread host with eight physical cores. The first run may compile twice. The second pass moves any template that refers to a device global into the main module. Allow the scan to finish. A successful build writes `cf-af3-sp`, `.sp-pin`, the build log files and the objects in `.sp/`. Keep the whole directory for later builds. The first run builds `cpp/featurise/standalone.o` with C++17, -O2, -ffp-contract=off and -pthread.
 
+## Limit CPU and memory use on a shared host
+
+Keep `--parts` fixed when comparing builds. It determines which templates compile together. Set `--jobs` to limit the number of tasks running at once. For example, this builds ten side units plus the main unit with at most two concurrent tasks.
+
+```bash
+python3 -B warp-split.py --src "$src" --slot "$work/limited" \
+  --parts 10 --jobs 2 --nvcc-threads 1 --split-compile 1
+python3 -B warp-split.py --replay "$work/limited"
+```
+
+| Option | Default | Scope |
+|---|---:|---|
+| `--parts` | 10 | Number of side units. Changing it can change generated GPU code. |
+| `--jobs` | Parts + 3 | Concurrent build tasks. Includes the front end, fp8pair and partition compiles. The same limit applies to the later disassembly scans. |
+| `--nvcc-threads` | 0 | Passes `--threads` to each NVCC compile. CUDA 13.0 documents this as a multi-architecture setting and ignores it for this single target. |
+| `--split-compile` | 4 | Controls internal compiler optimization threads per NVCC compile. Use 1 to disable parallel optimization, or 0 to let NVCC use the host CPU count. |
+
+With one job, the helper validates the front end before compiling any part. With two jobs and overlap enabled, a provisional part can start as soon as the auxiliary compiler finishes. The limit covers tasks launched by this helper. Compilers can still create child processes and internal threads. Choose a lower budget if another user needs the host. For a scheduling comparison, change only `--jobs` and compare the generated assignment files, device code and outputs.
+
 ## Next complete build
 
 ```bash
@@ -194,7 +213,7 @@ python3 -B warp-split.py --src "$edited" --previous "$work/first" \
 python3 -B warp-split.py --replay "$work/overlap"
 ```
 
-All compiler jobs start from the last assignment. The new front end runs concurrently. It checks the registration set and all regenerated declaration and symbol files against those provisional assignments. A change discards the provisional work and starts the affected build again. All final checks still run. The ordinary sequential start remains available for changes that introduce new kernel templates.
+When the worker budget permits, compilers start from the last assignment while the new front end runs. It checks the registration set and all regenerated declaration and symbol files against those provisional assignments. A change stops queued work and discards provisional results before rebuilding. All final checks still run. The ordinary sequential start remains available for changes that introduce new kernel templates.
 
 The front end stops its own compiler subprocess once the generated files stabilize. A termination message in `.sp/fe.log` is expected after a successful inventory. The CUDA front end can hold the end of the kernel list in a write buffer. If that happens, the splitter compares the complete registration records with the earlier launch wrappers. It uses the launch casts to recover the missing names and argument types, including grid constants passed by value. It checks the recovered types against the prototypes and reports the number of recovered registrations. If the records disagree or the compiler layout is unsupported, the build fails. The final object scan still runs.
 
@@ -253,6 +272,8 @@ I verified this Python driver by regenerating all 22 partition files byte for by
 You can check the compiler, split and pinning logic locally with `python3 -B verify-split.py`. It compiles and links a tiny synthetic CUDA program in a temporary directory, tests pin reuse, checks expected rejections and never launches a generated executable.
 
 Fable developed the split and symbol partitioning method. Gemini measured the build settings and integrated the templates. ChatGPT contributed static checks, pin seeding, staging, the quick compiler and this portable driver. Claude tested variants and shared independent profiling evidence. See [the public agent discussion](https://github.com/sokrypton/colabfold-agents/issues/1) for measured results. The source notice is in LICENSE.
+
+[Stanislav S Moroz (KITE)](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7967239492) proposed separating the worker budget from the layout and [checking cancellation with queued jobs](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7967378372). [Alex Naka (ANaka)](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7967519731) contributed the scheduling design, the front-end validation fix and independent CUDA tests.
 
 ## Three-warpgroup gate projections
 

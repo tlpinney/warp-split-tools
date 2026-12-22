@@ -199,7 +199,7 @@ def scan(folder, i):
     return refs & pins["names"](folder / f"part{i}.syms")
 
 
-def checked_overlap(work, flags, folder, previous, n, compile_part):
+def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra, workers):
     """Compile with the old assignments while independently producing new ones."""
     old = previous / ".sp" / "stub.c"
     stub = folder / "stub.c"
@@ -207,11 +207,11 @@ def checked_overlap(work, flags, folder, previous, n, compile_part):
     assign(old, folder, n, keep)
     stop = threading.Event()
     started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=n + 2) as pool:
-        front = pool.submit(frontend, work, flags, folder)
-        parts = [pool.submit(compile_part, i, stop) for i in range(n + 1)]
+
+    def validate():
+        # Keep this slot until queued compilers know whether the old layout is usable.
         try:
-            front.result()
+            frontend(work, flags, folder)
             current = pins["preflight"](previous, stub, True)
             with tempfile.TemporaryDirectory(dir=folder, prefix="validate-") as path:
                 expected = Path(path)
@@ -222,6 +222,31 @@ def checked_overlap(work, flags, folder, previous, n, compile_part):
                         name = f"part{i}.{suffix}"
                         if (expected / name).read_bytes() != (folder / name).read_bytes():
                             same = False
+            if not same:
+                stop.set()
+            return current, same
+        except BaseException:
+            stop.set()
+            raise
+
+    def auxiliary():
+        try:
+            build_extra()
+        except BaseException:
+            stop.set()
+            raise
+
+    # Only the caller waits for futures. A serial worker validates the old layout
+    # first and leaves all compilation of parts to the regular path.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        front = pool.submit(validate)
+        pair = pool.submit(auxiliary)
+        parts = []
+        if workers > 1:
+            parts = [pool.submit(compile_part, i, stop) for i in range(n + 1)]
+        try:
+            current, same = front.result()
+            pair.result()
             elapsed = time.monotonic() - started
             if same:
                 print(
@@ -230,7 +255,7 @@ def checked_overlap(work, flags, folder, previous, n, compile_part):
                 )
                 for part in parts:
                     part.result()
-                return current, True
+                return current, bool(parts)
             print(f"Assignment changed after {elapsed:.1f} s, discarding provisional objects", flush=True)
         finally:
             stop.set()
@@ -245,7 +270,10 @@ def checked_overlap(work, flags, folder, previous, n, compile_part):
     return current, False
 
 
-def split_build(src, root, previous, n, overlap=False):
+def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_threads=0, split_compile=4):
+    workers = n + 3 if jobs is None else min(jobs, n + 3)
+    ensure(workers >= 1, "Use at least one worker")
+    ensure(nvcc_threads >= 0 and split_compile >= 0, "CUDA compiler thread counts cannot be negative")
     nvcc = shutil.which("nvcc")
     ensure(
         nvcc and shutil.which("cuobjdump") and shutil.which("objcopy"),
@@ -262,10 +290,10 @@ def split_build(src, root, previous, n, overlap=False):
         "-O1",
         "-std=c++17",
         "--threads",
-        "0",
+        str(nvcc_threads),
         *target,
         "--split-compile",
-        "4",
+        str(split_compile),
         "--default-stream",
         "per-thread",
         "--use_fast_math",
@@ -314,28 +342,26 @@ def split_build(src, root, previous, n, overlap=False):
     def build_extra():
         run([*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log")
 
-    # Start the independent auxiliary compilation with the first CUDA parts.
-    aux = ThreadPoolExecutor(1)
-    extra = aux.submit(build_extra)
-    try:
-        ready = False
-        if overlap:
-            ensure(previous is not None, "Overlap needs a previous complete split")
-            keep, ready = checked_overlap(work, flags, folder, previous, n, compile_part)
-        else:
-            frontend(work, flags, folder)
+    print(f"Using {n} side parts, at most {workers} jobs, --threads {nvcc_threads} --split-compile {split_compile}", flush=True)
+    ready = False
+    if overlap:
+        ensure(previous is not None, "Overlap needs a previous complete split")
+        keep, ready = checked_overlap(work, flags, folder, previous, n, compile_part, build_extra, workers)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            front = pool.submit(frontend, work, flags, folder)
+            extra = pool.submit(build_extra)
+            front.result()
             print(f"Front end {time.monotonic() - start:.1f} s", flush=True)
             keep = pins["preflight"](previous, folder / "stub.c", True) if previous else set()
-    finally:
-        aux.shutdown(wait=True)
-    extra.result()
+            extra.result()
 
     for attempt in range(1, 4):
         (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
         if not ready:
             assign(folder / "stub.c", folder, n, keep)
         pins["audit"](root, "front")
-        with ThreadPoolExecutor(max_workers=n + 2) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             if not ready:
                 list(pool.map(compile_part, ids))
             ready = False
@@ -386,13 +412,20 @@ def main():
     parser.add_argument("--src", type=Path, help="Root of a trusted source tree")
     parser.add_argument("--slot", type=Path, help="New directory for all build artifacts")
     parser.add_argument("--previous", type=Path, help="Previously checked split on this host")
-    parser.add_argument("--parts", type=int, default=10, help="Number of side compilations in parallel")
+    parser.add_argument("--parts", type=int, default=10, help="Number of side units in the layout (default 10)")
+    parser.add_argument("--jobs", type=int, help="Concurrent build tasks, including the front end and fp8pair (default parts + 3)")
+    parser.add_argument("--nvcc-threads", type=int, default=0, help="Pass --threads to nvcc (default 0)")
+    parser.add_argument("--split-compile", type=int, default=4, help="Pass --split-compile to nvcc (default 4)")
     parser.add_argument(
         "--overlap-front-end",
         action="store_true",
         help="Compile using a previous assignment while regenerating and comparing every assignment file",
     )
     args = parser.parse_args()
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if min(args.nvcc_threads, args.split_compile) < 0:
+        parser.error("--nvcc-threads and --split-compile must be nonnegative")
     if args.overlap_front_end and not args.previous:
         parser.error("--overlap-front-end requires --previous")
     if args.replay:
@@ -404,7 +437,10 @@ def main():
         parser.error("Use --src and --slot, with 1 to 64 parts")
     root = args.slot.parent.resolve(strict=True) / args.slot.name
     prev = args.previous.resolve(strict=True) if args.previous else None
-    split_build(args.src, root, prev, args.parts, args.overlap_front_end)
+    split_build(
+        args.src, root, prev, args.parts, args.overlap_front_end,
+        jobs=args.jobs, nvcc_threads=args.nvcc_threads, split_compile=args.split_compile,
+    )
 
 
 if __name__ == "__main__":

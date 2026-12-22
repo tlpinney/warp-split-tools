@@ -210,6 +210,11 @@ void launch(Param a) {
         (p / "af3.cu").write_text(code)
         base = tmp / "first"
         opts = ["--src", src, "--parts", "2"]
+        for flag, value in [("--jobs", "0"), ("--jobs", "-2"), ("--nvcc-threads", "-1"), ("--split-compile", "-1")]:
+            invalid_slot = tmp / "invalid-budget"
+            call(*opts, flag, value, "--slot", invalid_slot, expected=False)
+            if invalid_slot.exists():
+                raise RuntimeError(f"Bad {flag} reached staging")
         print(call(*opts, "--slot", base))
         print(call("--replay", base))
         check_registration_tail(base, tmp)
@@ -226,7 +231,7 @@ void launch(Param a) {
         call(*opts, "--slot", tmp / "missing", "--overlap-front-end", expected=False)
         fast = [*opts, "--previous", base, "--overlap-front-end"]
         same = tmp / "same"
-        out = call(*fast, "--slot", same)
+        out = call(*fast, "--slot", same, "--jobs", "2")
         print(out)
         if "Overlapped inventory verified" not in out or (same / ".sp/discarded").exists():
             raise RuntimeError("Body change should keep the same owners")
@@ -257,6 +262,18 @@ void launch(Param a) {
         candidate = instructions(same)
         if candidate != instructions(new) or candidate == instructions(base):
             raise RuntimeError("Edited code did not match across the two build methods")
+        serial = tmp / "serial"
+        out = call(*fast, "--slot", serial, "--jobs", "1", "--nvcc-threads", "1", "--split-compile", "1")
+        if "Overlapped inventory verified" not in out or (serial / ".sp/discarded").exists():
+            raise RuntimeError("Serial validation failed")
+        call("--replay", serial)
+        for i in range(3):
+            for kind in ("inc", "syms"):
+                name = f".sp/part{i}.{kind}"
+                if (serial / name).read_bytes() != (new / name).read_bytes():
+                    raise RuntimeError("Worker budget changed assignment " + name)
+        if (serial / ".sp-pin").read_bytes() != (new / ".sp-pin").read_bytes():
+            raise RuntimeError("Serial build changed the pin set")
         print(
             "All 12 changed device functions checked against the conventional split.",
             sum(candidate[k] != v for k, v in instructions(base).items()),
@@ -264,7 +281,7 @@ void launch(Param a) {
         )
         changed = tmp / "new-kernel"
         (p / "af3.cu").write_text(code.replace("}\nint main()", " demo<12><<<1,32>>>(a);\n}\nint main()"))
-        out = call(*fast, "--slot", changed)
+        out = call(*fast, "--slot", changed, "--jobs", "2")
         print(out)
         if "Assignment changed" not in out or not (changed / ".sp/discarded").is_dir():
             raise RuntimeError("Need to discard stale assignment")
@@ -276,7 +293,7 @@ void launch(Param a) {
 
         (p / "af3.cu").write_text(extra_global(8))
         extra = tmp / "same-name"
-        out = call(*fast, "--slot", extra)
+        out = call(*fast, "--slot", extra, "--jobs", "2")
         print(out)
         if "Overlapped inventory verified" not in out or "Repeating with" not in out:
             raise RuntimeError("Expected the final global-reference scan to require a second pass")
@@ -289,13 +306,22 @@ void launch(Param a) {
         if (invalid / "cf-af3-sp").exists():
             raise RuntimeError("Invalid source linked")
         (p / "af3.cu").write_text(code)
+        # A failed auxiliary compilation must block linking, even on a verified overlap.
+        pair = p / "fp8pair.cu"
+        original = pair.read_bytes()
+        pair.write_text("#error auxiliary compilation failure\n")
+        bad_pair = tmp / "bad-pair"
+        call(*fast, "--slot", bad_pair, "--jobs", "2", expected=False)
+        if (bad_pair / "cf-af3-sp").exists():
+            raise RuntimeError("Linked despite failed fp8pair compilation")
+        pair.write_bytes(original)
         host.write_text("int different(int i){return i;}\n")
         call(*opts, "--slot", tmp / "changed", "--previous", base, expected=False)
         other = new / ".sp/part1.inc"
         other.write_text(other.read_text() + "//changed\n")
         call("--replay", new, expected=False)
         print(
-            "Split, seeded build, overlapped build, assignment change, global change, invalid source, host-input check, replay and failure cases passed."
+            "Split, worker limits, seeded build, overlap, assignment change, global change, invalid source, auxiliary failure, host-input check and replay passed."
         )
 
 
