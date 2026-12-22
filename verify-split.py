@@ -34,6 +34,61 @@ def check_flash_tags():
     print("Flash slice checks passed")
 
 
+def check_quick_helpers():
+    """Exercise late flash selectors, optional variants and fused atom launchers."""
+    quick = here / "warp-quick.py"
+    if not quick.is_file():
+        return
+    q = runpy.run_path(str(quick))
+
+    def reject(fn, *args):
+        try:
+            fn(*args)
+        except ValueError:
+            return
+        raise RuntimeError(f"{fn.__name__} accepted an incompatible declaration")
+
+    helper = q["flash_selector_decl"]
+    for route, name, args in (
+        ("flash8", "flQ8Slots2", "int n, int lastKeys"),
+        ("flash16", "flMultiProd48", "int n"),
+    ):
+        call = name + "(n)"
+        decl = f"inline bool {name}({args}) " + "{\n  return n > 0;\n}\n"
+        if helper(decl, call, route) != decl or helper(decl, "", route) or helper(decl, call, "tok90"):
+            raise RuntimeError("Host selector extraction failed")
+        for bad in ("", decl + decl, decl.replace("int n", "long n"),
+                    decl.replace("return n > 0;", "{ return false; }"),
+                    decl.replace("return n > 0;", "#if 0\n#endif")):
+            reject(helper, bad, call, route)
+
+    check = q["check_known_variants"]
+    check("flashd16", ["a"], ["a"], "decl", "decl")
+    check("tok90", ["a"], ["a", "b"], "decl", "decl\nother")
+    reject(check, "flashd16", ["a"], ["a", "b"], "decl", "decl\nother")
+    reject(check, "flashd16", ["a"], ["a"], "decl", "changed")
+    reject(check, "tok90", ["a"], [], "decl", "")
+    reject(check, "tok90", ["a"], ["a"], "decl", "changed")
+
+    outputs = q["affn_output_args"]
+    for isq, launcher, old, extra, names in (
+        (True, "runQkvLn", "const __nv_bfloat16* act16 = nullptr",
+         "__nv_bfloat16* stActOut16 = nullptr, bool* didStAct16 = nullptr", ["stActOut16", "didStAct16"]),
+        (False, "runLn", "bool* didActOut16 = nullptr",
+         "bool skipAct32 = false, bool* didSkipAct32 = nullptr", ["skipAct32", "didSkipAct32"]),
+    ):
+        proto = "inline void " + launcher + "(" + old
+        full = proto + ", " + extra + ")"
+        if outputs(proto + ")", isq) or outputs(full, isq) != names:
+            raise RuntimeError("Atom launch arguments are out of order")
+        reject(outputs, full + full, isq)
+        reject(outputs, full.replace("bool*", "long*"), isq)
+    for func, marker in (("affn_fusion_declarations", "FUSEQ"), ("affn_start_declarations", "STARTQ")):
+        if q[func]("", ""):
+            raise RuntimeError("Unused atom state leaked into the launcher")
+        reject(q[func], "", marker)
+
+
 def check_token_epilogues():
     """Only token launchers that call the runtime predicate need its declaration."""
     quick = here / "warp-quick.py"
@@ -109,6 +164,7 @@ def call(*args, expected=True):
 def test():
     check_flash_tags()
     check_token_epilogues()
+    check_quick_helpers()
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
         src = tmp / "input"

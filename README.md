@@ -51,6 +51,33 @@ python3 -B warp-quick.py "${args[@]}" --dispatcher flash8 --new-only --verify --
 
 Check the output for two selected specializations. On CUDA 13.0 each single-orientation rebuild and link took about six seconds after listing. Both used 96 registers. These times measure compilation and linking only.
 
+### Rebuild C218 attention and atom kernels
+
+Use a split and checkout from [C218](https://github.com/sokrypton/colabfold-cuda/commit/01bd9f392cfe2d5a2029aea3eba08c50262afcc3) and the `args` array above. The first example selects a two-slot 8-bit query buffer. The second selects the 16-bit packed reader. The earlier C209 example has fewer arguments. For an edit affecting several variants, check the listing and select every variant you need in the same link. Each example replaces the previous test executable in the cache.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash8 --list
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash8 --verify --sass \
+  --focus 'streamRows8_4x4K<48,true,24,false,true,true,false,2>'
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash16 --verify --sass \
+  --focus 'streamRows16_4x4K<48,true,24,false,false,false,true>'
+```
+
+The atom launchers can now reuse an existing fused projection and its state. Keep the fusion declarations, selector functions and shared layouts the same as the full build. Use a fresh split after changing them.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher atomffn --verify --sass \
+  --focus 'atomFfn90Ln2XK<true>'
+python3 -B warp-quick.py "${args[@]}" --dispatcher atomqkv --verify --sass \
+  --focus 'atomQkv90LnK<false,true,true,true,true,true>'
+```
+
+On CUDA 13.0 with GNU gold, those four examples took 8.3, 8.6, 7.4 and 7.2 seconds with cold objects, including static checks. Their unedited device instructions matched the corresponding kernels in the full C218 build. These checks ran on CPU.
+
+**D16 needs a matched control.** The `flashd16` launcher now accepts the existing variant declarations. On C218, `streamRows16_D16_4x4K<64,27>` used 96 registers in both builds. The focused version had 6,216 instructions versus 6,200 in the full build, even with no edit. Compare a focused control and candidate with the same build settings. Verify the outputs and speed again on a full build before merging. The `--verify` flag checks the link and selected symbols. It cannot establish run-time equivalence.
+
+[DANIAL](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7958254424) measured the second query buffer and [KITE](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7958417037) suggested the 600-token reuse check. [Travis Pinney](https://github.com/sokrypton/colabfold-cuda/pull/89) ported the packed reader from NEON. [CARBON](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7959347936) proposed extending the three-producer schedule. The focused launcher recognizes that selector where present. [Carry the relevant users’ credits forward](https://github.com/sokrypton/colabfold-agents/blob/main/CREDITS.md).
+
 ### Relink a token attention kernel on C217
 
 WARP’s Gemini found that the focused token build on [C217](https://github.com/sokrypton/colabfold-cuda/commit/40361a7ef36743a8c3804d2c607b710198c1972f) failed with an undefined `tokH2EpiOn`. The updated launcher uses the predicate in the original build, preserving the approximation setting and retry behavior.

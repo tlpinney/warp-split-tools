@@ -747,18 +747,26 @@ def affn_header(files, n, s, k):
         "atomFfn90Ln2EK": "Ln2Lay",
         "atomFfn90Ln2XK": "Ln2Lay",
     }.get(k)
-    return (
-        preamble
-        + h
-        + s[x : s.index("__global__ void packAtomQkv4WK", x)]
-        + (block(s, "struct " + extra + " {") if extra else "")
-        + (
-            block(s, "template <int SD>\n__device__ __forceinline__ void mmaQ128(", "\n}")
-            + block(s, "__device__ __forceinline__ uint64_t desc64q(", "\n}")
-            + block(s, "__device__ __forceinline__ uint32_t pack2q(", "\n}")
-            if extra and "void mmaQ128(" in s else ""
-        )
-    )
+    declarations = s[x : s.index("__global__ void packAtomQkv4WK", x)]
+    out = preamble + h + declarations
+    if extra:
+        out += block(s, "struct " + extra + " {")
+        if "void mmaQ128(" in s:
+            # The helper definitions can straddle the weight packer. If the
+            # original preamble contains one already, keep its original order.
+            for label in (
+                "template <int SD>\n__device__ __forceinline__ void mmaQ128(",
+                "__device__ __forceinline__ uint64_t desc64q(",
+                "__device__ __forceinline__ uint32_t pack2q(",
+            ):
+                require(s.count(label) == 1, "Missing or ambiguous atom helper " + label)
+                helper = block(s, label, "\n}")
+                if label in declarations:
+                    require(helper in declarations, "Partial atom helper " + label)
+                else:
+                    out += helper
+                require(out.count(label) == 1, "Duplicate atom helper " + label)
+    return out
 
 
 def grid_headers(files, n, s, k):
@@ -2217,6 +2225,27 @@ extern std::vector<std::function<void()>> FORGET_HOOKS;
     return src, fp(clean)
 
 
+def flash_selector_decl(s, fun, route):
+    # New host selectors in C218 and C219. Keep the helper in the fingerprint
+    # so a base with a different default cannot silently supply an old definition.
+    selectors = {
+        "flash8": ("flQ8Slots2", "int n, int lastKeys"),
+        "flash16": ("flMultiProd48", "int n"),
+    }
+    if route in selectors:
+        helper_name, params = selectors[route]
+        if helper_name + "(" in fun:
+            sig = f"inline bool {helper_name}({params}) " + "{"
+            require(s.count(sig) == 1, "Unknown flash selector " + helper_name)
+            selector = block(s, sig, "\n}")
+            require(
+                selector.count("{") == 1 and selector.count("}") == 1 and "#" not in selector,
+                "Unexpected nested or preprocessor body in " + helper_name,
+            )
+            return selector
+    return ""
+
+
 def flash_expand(files, route):
     """Prepare the four ordinary LAST specializations as independently verifiable strong entry points."""
     s = get(files, "flash90")
@@ -2277,6 +2306,7 @@ def flash_expand(files, route):
     src += s[i:j].rstrip() + ";\n"
     normalized = s[:j] + s[z:]
     fun = block(s, "template <int LAST>\ninline void " + name + "(", "\n}")
+    src += flash_selector_decl(s, fun, route)
     if "biasHintMode(" in fun:
         # Keep the dispatcher's exact bit selection and the base header's AF3_B_HINT default.
         helper = re.findall(r"(?m)^inline int biasHintMode\(\) *\{[^{}\n]*\}[ \t]*$", c)
@@ -2646,6 +2676,76 @@ def affn_exact_pack(s):
     return block(s, decl, "\n}")
 
 
+def affn_fusion_declarations(s, launchers):
+    """Reuse the split's fused FFN/QKV kernels and shared state in the focused host object."""
+    if not re.search(r"\b(?:FUSEQ|QKV_PACKED8?|fuseQkvRoute|fuseMismatch)\b", launchers):
+        return ""
+    records = ("struct LnQParams : LnParams {", "struct FuseQRec {", "struct FuseQ {")
+    variables = (
+        "FuseQ FUSEQ",
+        "std::map<const half*, half*>* QKV_PACKED",
+        "std::map<const half*, uint8_t*>* QKV_PACKED8",
+    )
+    lines = s.splitlines()
+    out = ""
+    for rec in records:
+        require(lines.count(rec) == 1, "Unsupported atom fusion record " + rec)
+        out += block(s, rec)
+    for var in variables:
+        decl = "inline LF_TLS " + var + (";" if var == variables[0] else " = nullptr;")
+        require(lines.count(decl) == 1, "Unsupported atom fusion state " + var)
+        out += "extern LF_TLS " + var + ";\n"
+    for proto in ("inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv)", "[[noreturn]] inline void fuseMismatch()"):
+        require(lines.count(proto + " {") == 1,
+                "Unsupported atom fusion helper " + proto)
+        out += proto.replace("inline ", "") + ";\n"
+    for kernel_name in ("atomFfnQkv90LnK", "atomFfnQkv90Ln2K"):
+        if kernel_name + "<" in launchers:
+            a, b, _ = span(s, kernel_name)
+            out += s[a:b].rstrip() + ";\n"
+    return out
+
+
+def affn_start_declarations(s, launchers):
+    if "STARTQ" not in launchers:
+        return ""
+    record = "struct StartRec {"
+    param = "struct QkvStParams : QkvLnParams {"
+    route = "inline int startRoute(int A, int q1, const half* qg, const half* kv)"
+    require(all(s.count(marker) == 1 for marker in (
+        record, param, route + " {", "inline LF_TLS StartRec STARTQ;", "inline void startFlush() {"
+    )), "Unsupported atom start fusion layout")
+    out = block(s, record) + block(s, param) + "extern LF_TLS StartRec STARTQ;\n"
+    out += route.removeprefix("inline ") + ";\n" + block(s, "inline void startFlush() {", "\n}")
+    if "atomSt16On(" in launchers:
+        require(s.count("inline bool atomSt16On() {") == 1, "Unsupported atom start precision")
+        out += "bool atomSt16On();\n"
+    for name in ("atomQkvSt90LnK", "atomQkvSt90Ln2K"):
+        if name + "<" in launchers:
+            a, b, _ = span(s, name)
+            out += s[a:b].rstrip() + ";\n"
+    return out
+
+
+def affn_output_args(s, qkv):
+    """Recognize the two extra outputs for deferred atom starts and skipped float writes."""
+    marker = "inline void runQkvLn(" if qkv else "inline void runLn("
+    require(s.count(marker) == 1, "Ambiguous atom launcher")
+    params = " ".join(s.split(marker, 1)[1].split(")", 1)[0].split())
+    if qkv:
+        base = "const __nv_bfloat16* act16 = nullptr"
+        extra = "__nv_bfloat16* stActOut16 = nullptr, bool* didStAct16 = nullptr"
+        names = ["stActOut16", "didStAct16"]
+    else:
+        base = "bool* didActOut16 = nullptr"
+        extra = "bool skipAct32 = false, bool* didSkipAct32 = nullptr"
+        names = ["skipAct32", "didSkipAct32"]
+    if params.endswith(base):
+        return []
+    require(params.endswith(base + ", " + extra), "Unknown atom launcher output arguments")
+    return names
+
+
 def affn_host(files, qkv=False):
     """Preserve the public launcher ABI and isolate all of its local static variables."""
     s = get(files, "atomffn90ln")
@@ -2698,6 +2798,7 @@ namespace tri90 {int smCount();}
         + block(s, "inline bool atomLnInterleaved(", "\n}")
         + block(s, "inline bool atomG306bOn(", "\n}")
     )
+    src += affn_fusion_declarations(s, launchers)
     src += "bool atomsAsN(size_t);\n" + block(
         t, "template <int NA, bool HAS_TR2, bool SACT = false, bool REG_ACT = false> struct TLay {"
     )
@@ -2736,8 +2837,10 @@ namespace tri90 {int smCount();}
             a, b, _ = span(v, name)
             src += v[a:b].rstrip() + ";\n"
         qfun = block(s, "inline void runQkvLn(", "\n}")
+        src += affn_start_declarations(s, qfun)
         qhead = qfun.split("{", 1)[0].removeprefix("inline ").rstrip()
         qargs = "act,prevY,prevGate,prevMask,qScale,qShift,kScale,kShift,xqIn,xkIn,qg,kv,wq,wg,wk,wv,A,q1,eps,preNormed,qScSh16,kScSh16,act16"
+        qargs = ",".join([qargs] + affn_output_args(s, True))
         src += qfun.replace("inline void runQkvLn(", "inline void warp_stage_runQkvLn(", 1)
         src += qhead + " {warp_stage_runQkvLn(" + qargs + ");}\n"
     args = [
@@ -2766,6 +2869,7 @@ namespace tri90 {int smCount();}
         "actOut16",
         "didActOut16",
     ]
+    args.extend(affn_output_args(s, False))
     src += fun.replace("inline void runLn(", "inline void warp_stage_runLn(", 1)
     src += head + " {warp_stage_runLn(" + ",".join(args) + ");}\n}\n"
     return src
@@ -2876,12 +2980,15 @@ def affn_list(base, inp, p0, exe, args, flags, wd, bank):
         host.count("warp_stage_runLn(") == 2 and (not qkv or host.count("warp_stage_runQkvLn(") == 2),
         "Reserved atom launcher identifier",
     )
+    current = get(inp, "atomffn90ln")
     expected = {
         "_ZN6affn905runLnEPfPK6__halfPKfS5_S5_PS1_S3_S3_S3_S5_S5_iiifbbS6_PK5uint4S3_S3_PK13__nv_bfloat16PSA_Pb"
+        + ("bSE_" if affn_output_args(current, False) else "")
     }
     if qkv:
         expected.add(
             "_ZN6affn908runQkvLnEPfPK6__halfPKfS5_S5_S5_S5_S5_S3_S3_PS1_S6_S3_S3_S3_S3_iifbPK5uint4S9_PK13__nv_bfloat16"
+            + ("PSA_Pb" if affn_output_args(current, True) else "")
         )
     src = wd / "launcher.cu"
     obj = wd / "launcher.o"
@@ -2907,7 +3014,10 @@ def affn_list(base, inp, p0, exe, args, flags, wd, bank):
     state = {"STREAM", "FORGET_HOOKS"}
     if "lfmath::allowApprox2" in host:
         state.add("_ZN6lfmath11APPROX_MODEE")
-    require(state <= names(obj, "U") and state <= names(p0, "u"), "Atom driver must share stream and hooks")
+    for name in ("FUSEQ", "STARTQ", "QKV_PACKED", "QKV_PACKED8"):
+        if re.search(r"\b" + name + r"\b", host):
+            state.add("_ZN6affn90" + str(len(name)) + name + "E")
+    require(state <= names(obj, "U") and state <= names(p0, "u"), "Atom driver must share stream, hooks and fusion state")
     spec = gather_specs(obj, active)
     raw = sorted(k for k in names(obj, "U") if any(n in k for n in active["atomffn90ln"]))
     require(len(raw) > 0, "No atom kernel dependencies")
@@ -3851,6 +3961,15 @@ def block_size_guard(wd, tc, keys):
     return obj
 
 
+def check_known_variants(route, old, new, prior, declared):
+    if old:
+        require(
+            (route == "tok90" and set(old) <= set(new) and declared.strip().startswith(prior.strip()))
+            or (route == "flashd16" and old == new and declared == prior),
+            "Existing variants must keep all declarations and layouts. Append new token variants after the existing ones, or use a fresh split.",
+        )
+
+
 def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     if args.dispatcher in ("atomffn", "atomqkv"):
         return affn_list(base, inp, p0, exe, args, flags, wd, bank)
@@ -3868,11 +3987,7 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     if route in ("tok90", "flashd16"):
         _, prior, _, old = variant_block(get(base, n), route)
         _, declared, _, new = variant_block(get(inp, n), route)
-        if old:
-            require(
-                route == "tok90" and set(old) <= set(new) and declared.strip().startswith(prior.strip()),
-                "Existing variants must keep all declarations and layouts. Append new token variants after the existing ones, or use a fresh split.",
-            )
+        check_known_variants(route, old, new, prior, declared)
         families = families + new
     if route in ("zy16", "zy16all"):
         families = [k for k in families if k + "(" in get(inp, n)]
