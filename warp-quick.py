@@ -406,19 +406,25 @@ def flash8_addition(s):
 
 
 def flash_body_switches(s, k):
-    """Retain the C146 feature defaults outside the sliced 4x4 body. Never invent a default."""
+    """Keep the original 8- and 16-bit feature defaults above each sliced kernel."""
     if k == "streamRows8_4x3bsK":
         return flash8_addition(s)[2]
-    if k != "streamRows8_4x4K":
+    if k == "streamRows8_4x4K":
+        keys = ("AF3_BS8", "AF3_PREB_NEXT")
+    elif k in ("streamRows16_4x2K", "streamRows16_4x3K", "streamRows16_4x4K"):
+        keys = ("AF3_BS16",)
+    else:
         return ""
     body = kernel(s, k)
     prefix = s[:span(s, k)[0]]
     out = ""
-    for key in ("AF3_BS8", "AF3_PREB_NEXT"):
+    for key in keys:
         if not re.search(r"\b" + key + r"\b", body):
             continue
         definitions = re.findall(r"(?m)^[ \t]*#[ \t]*(?:define|undef)[ \t]+" + key + r"\b.*", prefix)
         if not definitions:
+            require(key != "AF3_BS16" or k != "streamRows16_4x2K",
+                    "Missing AF3_BS16 guard above the 4x2 kernel")
             continue
         guard = r"(?m)^#ifndef " + key + r"\n#define " + key + r"[ \t]+[01][ \t]*(?://[^\n]*)?\n#endif\n"
         matches = re.findall(guard, prefix)
@@ -1106,7 +1112,7 @@ def split_toolkit_check(tc, main):
 
 
 def check_parameter_bank(label, old, new):
-    # cuobjdump -res-usage orders REG STACK SHARED LOCAL CONSTANT[0] ... on Hopper.
+    # resource_values keeps the named parameter bank at offset 4.
     if old is None:
         return
     require(len(old) >= 5 and len(new) >= 5, "Missing parameter bank size for " + label)
@@ -1117,10 +1123,24 @@ def check_parameter_bank(label, old, new):
     )
 
 
+def resource_values(line):
+    # cuobjdump may print e.g. CONSTANT[2]:12 before CONSTANT[0]:1408.
+    # Place the five fields used by the ABI / resource checks first, preserving
+    # every other field for the object-to-executable consistency check.
+    fields = re.findall(r"(\S+?):(\d+)(?=\s|$)", line)
+    values = dict(fields)
+    keys = ("REG", "STACK", "SHARED", "LOCAL", "CONSTANT[0]")
+    require(
+        len(fields) == len(values) == len(line.split()) and all(k in values for k in keys),
+        "Incomplete or ambiguous cuobjdump resource row: " + line[:240],
+    )
+    return tuple(int(values[k]) for k in keys) + tuple(int(v) for k, v in fields if k not in keys)
+
+
 def resource_table(path):
     text = capture(["cuobjdump", "-res-usage", str(path)])
     return {
-        k: tuple(map(int, re.findall(r":(\d+)", v)))
+        k: resource_values(v)
         for k, v in re.findall(r"Function ([^:\s]+):\s+([^\n]+)", text)
     }
 
@@ -2200,7 +2220,13 @@ def flash_expand(files, route):
     )
     src = zy16_host(s) + "#include <type_traits>\n"
     level2 = route == "flashd16" and "inline bool use192sLevel2()" in s
-    if level2:
+    limit = ""
+    if route == "flash16x2":
+        launch = block(s, "template <int LAST>\ninline void streamRows16_4x2(", "\n}")
+        if "flFastMax(" in launch:
+            require(c.count("inline int flFastMax(bool k8) {") == 1, "Unknown flFastMax definition")
+            limit = block(c, "inline int flFastMax(bool k8) {", "\n}")
+    if level2 or "lfmath::allowApprox2()" in limit:
         # Keep the optional C144 level distinct from a bare --approx.
         src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
@@ -2220,7 +2246,10 @@ def flash_expand(files, route):
         + block(s, "struct Params {")
         + block(s, "inline void fillTailBal(", "\n}")
         + block(s, "inline bool fillSplit16(", "\n}")
+        + limit
     )
+    if route in ("flash16", "flash16x2", "flash16x3"):
+        src += flash_body_switches(s, STAGE_ROUTES[route][3][0])
     if route == "flash16" and "++BIAST16_LAUNCHES" in s:
         require("inline LF_TLS unsigned BIAST16_LAUNCHES = 0;" in c, "Unexpected transposed-bias launch counter")
         src += "extern LF_TLS unsigned BIAST16_LAUNCHES;\n"
@@ -2241,7 +2270,17 @@ def flash_expand(files, route):
     src += s[i:j].rstrip() + ";\n"
     normalized = s[:j] + s[z:]
     fun = block(s, "template <int LAST>\ninline void " + name + "(", "\n}")
+    if "biasHintMode(" in fun:
+        # Keep the dispatcher's exact bit selection and the base header's AF3_B_HINT default.
+        helper = re.findall(r"(?m)^inline int biasHintMode\(\) *\{[^{}\n]*\}[ \t]*$", c)
+        require(len(helper) == 1, "Unknown biasHintMode definition in common.cuh")
+        src += helper[0] + "\n"
     decl = fun.split("{", 1)[0].replace("inline void ", "void ")
+    paired = route == "flash16" and "hPair" in fun
+    if paired:
+        # C209 adds a launch argument. Explicit specializations cannot repeat its default.
+        require(decl.count("int mode, bool hPair = false)") == 1, "Unknown paired-head signature")
+        decl = decl.replace("bool hPair = false)", "bool hPair)")
     if route == "flash16x2":
         require(
             "bool oddSolo = false, int useHacc = -1, int efOverride = -1)" in decl,
@@ -2268,6 +2307,9 @@ def flash_expand(files, route):
             + ">(p,sms,useRh,mode); }\n"
         )
     src += "}\n"
+    if paired:
+        require(src.count(">(p,sms,useRh,mode); }") == 4, "Unknown paired-head wrappers")
+        src = src.replace(">(p,sms,useRh,mode); }", ">(p,sms,useRh,mode,hPair); }")
     if route == "flash16x2":
         src = src.replace(">(p,sms,useRh,mode); }", ">(p,sms,useRh,oddSolo,useHacc,efOverride); }")
     if route == "flashd16":
@@ -2429,7 +2471,10 @@ def tok_expand(files, short=False, vt=False, r4=False):
         block(s, "struct VtParams : Params {")
         + "\nextern float TOK90_E8, TOK90_VT8_SCALE;\nextern bool TOK90_RAN,TOK90_V256,TOK90_VT8_RAN;\nextern const uint8_t* TOK90_VT8;\n"
     )
-    if not short and not vt and not r4 and "TOK90_QK8" in s:
+    if not short and not vt and not r4:
+        require(s.count("inline LF_TLS bool TOK90_BIASPRE = false;") == 1, "Unexpected token bias readiness flag")
+        src += "extern bool TOK90_BIASPRE;\n"
+    if not vt and not r4 and "TOK90_QK8" in s:
         for declaration in ("const uint8_t* TOK90_QK8 = nullptr", "bool TOK90_QK8_RAN = false"):
             require(
                 s.count("inline LF_TLS " + declaration + ";") == 1,
@@ -2483,6 +2528,15 @@ def tok_expand(files, short=False, vt=False, r4=False):
         fun = block(s, "inline void " + name + "(", "\n}")
         proto = fun.split("{", 1)[0].removeprefix("inline ").rstrip()
         require(h + fun in s and s.count(fun) == 1 and proto.count("(") == 1, "Unknown short dispatcher")
+        if "tokH2EpiOn(" in fun:
+            require(s.count("inline bool tokH2EpiOn() {") == 1, "Unknown token epilogue predicate")
+            src += "bool tokH2EpiOn();\n"
+        if "tok90R400_128ctaK" in fun:
+            # This dispatcher edits the R3 templates only. Keep the 400-token kernel in the base.
+            signature = "__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p)"
+            require(s.count("\n" + signature + " {") == 1 and "tok90R400_128ctaK<" not in fun,
+                    "Expected the C209 single-instance 400-token kernel")
+            src += block(s, "struct LayR400_128 {") + signature + ";\n"
         i, j, z = span(s, "tok90R3OneWaveK")
         src += s[i:j].rstrip() + ";\n"
         src += (
@@ -3334,6 +3388,8 @@ def gg_state(driver, base):
     uses = set(capture(["nm","-u",str(driver)]).split())
     shared = {t[2] for row in capture(["nm","--defined-only",str(base)]).splitlines()
               if len(t:=row.split())==3 and t[1] in ("u","V")}
+    if "_ZN4fl908Q_PACKEDE" in uses or "_ZN4fl908Q_PACKEDE" in shared:
+        symbols.add("_ZN4fl908Q_PACKEDE")
     require(symbols <= uses and symbols <= shared, "Missing shared GG job state or unsupported storage model")
 
 
@@ -3395,13 +3451,22 @@ extern LF_TLS int V8T_L, V8T_T, BLK32K_L, BLK32K_T;
 extern LF_TLS bool V8T_ONLY, V8T_BIAST, BLK32K_ONLY, Q_COMPACT;
 """
     host += part(c, "inline int compactQEnv(", "inline uint8_t* v8tScratch(")
+    if "fl90::Q_PACKED" in s:
+        require(c.count("inline LF_TLS bool Q_PACKED = false;") == 1, "Unknown packed query state")
+        require(c.count("inline bool qPackedOn(int n)") == 1, "Unknown packed query policy")
+        host += "extern LF_TLS bool Q_PACKED;\n"
+        host += block(c, "inline bool qPackedOn(int n)", "\n}")
     if "fl90::BIAST16" in s:
         require("inline LF_TLS bool BIAST16 = false;" in c, "Unexpected transposed-bias flag")
         host += "extern LF_TLS bool BIAST16;\n"
         host += block(fl, "constexpr int BQ =", ";")
         host += block(c, "inline bool biasT16Env()", "}")
         host += block(fl, "inline bool approxExpAllowed()", "}")
-        host += block(fl, "inline bool biasT16Takes(", "\n}")
+        takes = block(fl, "inline bool biasT16Takes(", "\n}")
+        if "blk32kRhAuto(" in takes:
+            require(fl.count("inline bool blk32kRhAuto(int n)") == 1, "Unknown 32 KiB head ordering")
+            host += block(fl, "inline bool blk32kRhAuto(int n)", "\n}")
+        host += takes
     host += decl(c,"inline uint8_t* v8tScratch(")+"}\n"
     # Match the trunk rounding and per-site dispatchers in the pinned main object.
     for marker in ("inline int wRound16(", "inline bool kvRnd16On("):
@@ -3865,7 +3930,7 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
                 + "ILi"
                 + str(i)
                 + "EEEvRKNS_6ParamsEi"
-                + ("" if route == "flashd16" else "bbii" if route == "flash16x2" else "bi")
+                + ("" if route == "flashd16" else "bbii" if route == "flash16x2" else "bi" + ("b" if route == "flash16" and "bool hPair" in host else ""))
                 for i in [16, 32, 48, 64]
             }
             require(names <= strong, "Missing LAST specializations")

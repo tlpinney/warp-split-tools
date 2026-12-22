@@ -2,6 +2,40 @@
 
 Use these developer tools on a trusted Linux checkout of [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda). They build an sm_90a executable. They never run it. They do not download data, weights, tools or source. Review the files and your checkout before compiling.
 
+## Fast rebuilds for kernel experiments
+
+**Build the complete branch once. Then change one kernel and relink.** On [WARP C209](https://github.com/sokrypton/colabfold-cuda/commit/2316db6c0c0b85ac1be64b9af9eec8f8cd5588ac) the second step took **3.9–6.2 seconds** in three CPU-only checks on CUDA 13.0 with GNU gold. These are elapsed times including Python startup, validation, rebuilding a single specialization and linking. Each check used unchanged source and an already compiled launcher. The first split build takes minutes. Results depend on the machine, linker, compiler and selected kernel.
+
+| Change | Use |
+|---|---|
+| First run, new checkout or toolchain | Make a complete split build from the matching source and pinned submodules. Compare it with the usual repository build. |
+| One supported kernel body | List the specializations, choose one that actually runs in your profile, then use `--focus`. |
+| Several files, new parameters, dispatch policy or shared headers | Use a full parallel build. The next build can reuse the previous partitioning. |
+| Unsupported branch or rejected edit | Use the standard build or make a fresh split. Keep the validation checks enabled. |
+
+From the directory containing these reviewed files, follow the **First split** section below. Keep `$src` and `$work` in the same Bash session. The following example is a **stock relink check** for C209. Set `edited` to your own source checkout for later trials. Keep the original split intact and use private caches for each concurrent experiment.
+
+```bash
+edited="$src"
+cache=$(mktemp -d)
+objects=$(mktemp -d)
+args=(--src "$edited" --relink "$work/first" --gold
+      --cache "$cache" --object-cache "$objects")
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash16 --new-only --list
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash16 \
+  --focus 'streamRows16_4x4K<48,true,24,false,false,true>'
+```
+
+The example writes `$cache/cf-af3-dispatch`. It does not execute it. The first listing may compile the launcher. The last boolean selects the paired-head specialization added in C209. Earlier revisions can have fewer parameters. Copy the full name from the listing for your own branch, and verify that the profiled length and precision use that route. Omit `--gold` if that linker is unavailable.
+
+| C209 dispatcher | Referenced specializations | List with cold launcher | Rebuild and relink after listing |
+|---|---:|---:|---:|
+| `flash16`, paired attention | 52 | 2.06 s | 6.18 s |
+| `gg`, fused grid projection | 44 | 4.60 s | 6.12 s |
+| `tok3`, short-token templates | 7 | 1.86 s | 3.86 s |
+
+The `gg` check used `goutgGin90K<true,true,gout90::ParamsGGE,true,true,false,true,true,3,false,true>`. The `tok3` check used `tok90R3OneWaveK<true,tk90::R2TailParams,true,7,0,false>`. The latter inherits the separate 400-token kernel from the base. Editing that non-template kernel requires a fresh build. The relinker now checks the constant bank by name and recognizes the newer packed-query, bias-hint and paired-head launchers. A successful link establishes build compatibility only. Check outputs, hardware counters and warm timing on your own GPU.
+
 ## Start here if you are merging into main
 
 Use the repository build for the initial comparison. With the checkout and its pinned `cpp` submodule in place, run `bash build.sh af3` from its root. For a Hopper build on a host without a visible GPU, use `bash build.sh af3 --archs=90`. Record both Git revisions, the compiler version and the binary you test.
