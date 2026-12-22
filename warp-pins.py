@@ -24,18 +24,60 @@ def names(path):
     return set(lines)
 
 
-def registered(p):
+def entries(p):
+    """Match the registration list to the launch wrappers, including any buffered tail."""
     data = text(p)
-    raw = re.findall(r"__cudaRegisterEntry\([^;]*?,\s*(_Z[A-Za-z0-9_]+),\s*\(?-?\d+\)?\);", data)
-    n = data.count("__cudaRegisterEntry(")
-    ensure(raw and len(raw) <= n <= len(raw) + 1, f"Registration format mismatch {len(raw)} of {n}")
-    if len(raw) < n:
-        ensure(";" not in data.rsplit("__cudaRegisterEntry(", 1)[-1], "Malformed registration")
-        print(
-            "Front end ends inside one registration. The global-reference scan still applies.",
-            file=sys.stderr,
+    marker = "__cudaRegisterEntry("
+    ready = re.findall(
+        r"__cudaRegisterEntry\(\w+, \(\(void \( \*\)\(([^;\n]*?)\)\)([^;\n]*?)\), (_Z\w+), \(?-?\d+\)?\);",
+        data,
+    )
+    count = data.count(marker)
+    ensure(ready and len(ready) <= count <= len(ready) + 1, "Unsupported registration list")
+    if len(ready) < count:
+        ensure(";" not in data.rsplit(marker, 1)[-1], "Malformed registration")
+    names = {name for _, _, name in ready}
+    ensure(len(names) == len(ready), "Duplicate kernel registration")
+
+    # The front end can retain several registrations in its last output buffer.
+    # Prototypes may pass a grid constant by reference. Use the launch cast, which
+    # carries the original by-value type, and check every available registration.
+    header = data.split(marker, 1)[0]
+    declared = set(re.findall(r"\b__device_stub_(_Z\w+)\(", header))
+    ensure(names <= declared, "Registration missing its device stub")
+    if names == declared:
+        return ready, []
+
+    prototypes = dict(re.findall(r"\bvoid __device_stub_(_Z\w+)\(([^;{}]*)\);", header))
+    ensure(set(prototypes) == declared, "Incomplete kernel prototype list")
+
+    def comparable(args):
+        # The device stub can take a reference to a by-value argument.
+        return re.sub(r"[\s&]", "", args)
+
+    wrappers = re.findall(r"\bvoid __device_stub_(_Z\w+)\([^;{}]*\)\s*\{([^{}]*)\}", header)
+    order = []
+    for name, body in wrappers:
+        cast = re.findall(r"__cudaLaunch\(\(\(char \*\)\(\(void \( \*\)\(([^;\n]*?)\)\)([^;\n]*?)\)\), \d+U\);", body)
+        ensure(len(cast) == 1, "Unsupported kernel launch cast in " + name)
+        ensure(
+            comparable(cast[0][0]) == comparable(prototypes[name]),
+            "Launch and prototype disagree for " + name,
         )
-    return set(raw)
+        order.append((*cast[0], name))
+    ensure(
+        len(order) == len(declared) == header.count("__cudaLaunch(")
+        and {k for _, _, k in order} == declared,
+        "Incomplete kernel wrapper list",
+    )
+    order.reverse()
+    ensure(order[: len(ready)] == ready, "Registration prefix disagrees with launch wrappers")
+    return ready, order[len(ready) :]
+
+
+def registered(p):
+    ready, recovered = entries(p)
+    return {name for _, _, name in ready + recovered}
 
 
 def inventory(root):
@@ -65,7 +107,9 @@ def preflight(root, stub, include):
     )
     current = registered(stub)
     safe_previously = templates - owners[0]
-    extra = (current - known) - pins
+    _, tail = entries(folder / "stub.c")
+    unassigned = {k for _, _, k in tail} - templates
+    extra = (current - (known - unassigned)) - pins
     print(
         f"{len(current)} registrations. {len(pins)} old pins. {len(safe_previously & current)} previous side entries. {len(extra)} new names to pin conservatively.",
         file=sys.stderr,

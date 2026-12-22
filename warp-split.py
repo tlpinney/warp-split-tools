@@ -38,12 +38,11 @@ def split_args(args):
 
 def assign(stub, out, n, keep):
     """Fable's extern-template partition. Keep CUDA's by-value const attribute."""
-    text = stub.read_text(errors="replace")
-    matches = re.findall(
-        r"__cudaRegisterEntry\(\w+, \(\(void \( \*\)\((.*?)\)\)(.*?)\), (_Z\w+), \(?-?\d+\)?\);", text
-    )
+    ready, recovered = pins["entries"](stub)
+    if recovered:
+        print(f"Recovered {len(recovered)} buffered registrations from launch wrappers", flush=True)
+    matches = ready + recovered
     names = [entry[2] for entry in matches]
-    ensure(names and set(names) == pins["registered"](stub), "Unsupported registration format")
     plain = sp.run(
         ["c++filt"], input="\n".join(names) + "\n", check=True, capture_output=True, text=True
     ).stdout.splitlines()

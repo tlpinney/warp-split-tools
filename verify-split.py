@@ -2,6 +2,7 @@
 """Exercise the split and pinning logic with tiny CUDA sources. Built executables are never launched."""
 
 from pathlib import Path
+import runpy
 import tempfile
 import sys
 import re
@@ -9,6 +10,49 @@ import subprocess as sp
 
 here = Path(__file__).resolve().parent
 script = here / "warp-split.py"
+
+
+def check_registration_tail(base, tmp):
+    """Truncate a private copy around a device-global kernel and compare the assignments."""
+    v = runpy.run_path(str(script))
+    pins = v["pins"]
+    keep = pins["names"](base / ".sp-pin")
+    folder = base / ".sp"
+    text = (folder / "stub.c").read_text()
+    marker = "__cudaRegisterEntry("
+    starts = [m.start() for m in re.finditer(re.escape(marker), text)]
+    if len(starts) < 3:
+        raise RuntimeError("Need several generated registrations for the truncation test")
+    stub = tmp / "test.stub.c"
+    out = tmp / "tail-check"
+    out.mkdir()
+    for cut in (starts[1], starts[1] + len(marker) + 1, starts[-1] + len(marker) + 1):
+        stub.write_text(text[:cut])
+        _, recovered = pins["entries"](stub)
+        if not recovered:
+            raise RuntimeError("Missing recovery of a buffered registration")
+        if cut == starts[1] and not any(k in keep for _, _, k in recovered):
+            raise RuntimeError("Test did not cover a pinned registration")
+        v["assign"](stub, out, 2, keep)
+        for i in range(3):
+            for suffix in ("inc", "syms"):
+                name = f"part{i}.{suffix}"
+                if (folder / name).read_bytes() != (out / name).read_bytes():
+                    raise RuntimeError("Tail recovery changed " + name)
+    short = text[: starts[1]]
+    for malformed in (
+        short.replace("__cudaLaunch(", "__badLaunch(", 1),
+        short.replace("((void ( *)(", "((void ( *)(long, ", 1),
+        short + marker + "invalid);",
+        short.replace("__cudaRegisterEntry(", "__badRegistration(", 1),
+    ):
+        stub.write_text(malformed)
+        try:
+            pins["entries"](stub)
+        except ValueError:
+            continue
+        raise RuntimeError("Invalid kernel inventory accepted")
+    print("Registration tail, pin, declarations and malformed wrapper checks passed.")
 
 
 def call(*args, expected=True):
@@ -48,6 +92,7 @@ void launch(Param a) {
         opts = ["--src", src, "--parts", "2"]
         print(call(*opts, "--slot", base))
         print(call("--replay", base))
+        check_registration_tail(base, tmp)
         pins = (base / ".sp-pin").read_text().splitlines()
         if not any("demoILi3E" in k for k in pins):
             raise RuntimeError("The kernel writing the device global was not pinned on this toolkit")

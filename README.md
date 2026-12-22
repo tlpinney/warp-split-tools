@@ -119,7 +119,9 @@ python3 -B warp-split.py --replay "$work/overlap"
 
 All compiler jobs start from the last assignment. The new front end runs concurrently. It checks the registration set and all regenerated declaration and symbol files against those provisional assignments. A change discards the provisional work and starts the affected build again. All final checks still run. The ordinary sequential start remains available for changes that introduce new kernel templates.
 
-The front end stops its own compiler subprocess once the generated files stabilize. A termination message in `.sp/fe.log` is expected after a successful inventory. The temporary registration file can end within a record. The inventory reads complete records and the final scan checks the generated objects. Check the build exit code, logs, executable and expected kernel list separately. Verify that every supported input reaches the intended implementation.
+The front end stops its own compiler subprocess once the generated files stabilize. A termination message in `.sp/fe.log` is expected after a successful inventory. The CUDA front end can hold the end of the kernel list in a write buffer. If that happens, the splitter compares the complete registration records with the earlier launch wrappers. It uses the launch casts to recover the missing names and argument types, including grid constants passed by value. It checks the recovered types against the prototypes and reports the number of recovered registrations. If the records disagree or the compiler layout is unsupported, the build fails. The final object scan still runs.
+
+An older split can be missing template assignments if its kernel list ended in that buffer. If `--replay` finds a mismatch, use the matching older tool version to inspect the existing files and make a fresh build with this version before measuring. Leave the old build directory intact. Check the build exit code, logs, executable and expected kernel list separately. Verify that every supported input reaches the intended implementation.
 
 ## Check an isolated kernel
 
