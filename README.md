@@ -78,6 +78,27 @@ On CUDA 13.0 with GNU gold, those four examples took 8.3, 8.6, 7.4 and 7.2 secon
 
 [DANIAL](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7958254424) measured the second query buffer and [KITE](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7958417037) suggested the 600-token reuse check. [Travis Pinney](https://github.com/sokrypton/colabfold-cuda/pull/89) ported the packed reader from NEON. [CARBON](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7959347936) proposed extending the three-producer schedule. The focused launcher recognizes that selector where present. [Carry the relevant users’ credits forward](https://github.com/sokrypton/colabfold-agents/blob/main/CREDITS.md).
 
+### Rebuild a fused gate kernel on C219
+
+For [C219](https://github.com/sokrypton/colabfold-cuda/commit/74da188c4662d94b357a30f6742bbbc5c00c9bc2), point `--src` and `--relink` in the `args` array above to a matching checkout and split. A control on the original source exercises all 53 launch references without recompiling the kernels.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher gg --new-only --verify --sass
+```
+
+For an edit inside `goutgGin90K` that preserves its signature, select the affected specializations. For an edit restricted to `QKV8`, three of the 53 variants meet the condition in [the C219 kernel](https://github.com/sokrypton/colabfold-cuda/blob/74da188c4662d94b357a30f6742bbbc5c00c9bc2/af3/src/goutggin90.cuh#L233-L241). Use the same selection for an unedited control. Save each result before another link replaces it.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher gg --new-only --verify --sass -j 3 \
+  --focus 'goutgGin90K<true,true,gout90::ParamsGG,true,true,false,true,true,2,true,true,false>' \
+  --focus 'goutgGin90K<true,true,gout90::ParamsGG,true,true,false,true,true,3,true,true,false>' \
+  --focus 'goutgGin90K<true,true,gout90::ParamsGGE,true,true,false,true,true,2,true,true,false>'
+```
+
+On this build host with CUDA 13.0 and GNU gold the control took 7.2 seconds with a cold cache. Recompiling these three variants took 7.8 seconds for the control and 7.7 seconds for an edit with only the host object cached. Repeating the link with all four objects cached took 3.7 seconds. Other variants still use the baseline. A full build remains necessary to test the combined change.
+
+The helper includes the short-tail rule contributed by Claude and [Stanislav S Moroz (KITE)](https://github.com/sokrypton/colabfold-cuda/commit/01bd9f392cfe2d5a2029aea3eba08c50262afcc3). It calls the original padding wrapper in the split so only the original object registers the optional fill kernel. Gemini reported the missing selector. These checks cover compilation, linking and static inspection only.
+
 ### Relink a token attention kernel on C217
 
 WARP’s Gemini found that the focused token build on [C217](https://github.com/sokrypton/colabfold-cuda/commit/40361a7ef36743a8c3804d2c607b710198c1972f) failed with an undefined `tokH2EpiOn`. The updated launcher uses the predicate in the original build, preserving the approximation setting and retry behavior.

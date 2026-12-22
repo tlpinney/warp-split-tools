@@ -48,6 +48,25 @@ def check_quick_helpers():
             return
         raise RuntimeError(f"{fn.__name__} accepted an incompatible declaration")
 
+    short = q["gg_short16_selector"]
+    takes = "short16To4x3(n)"
+    sel = "inline bool short16To4x3(int n) {\n  return n > 0;\n}\n"
+    if short("", "") or short(sel, "") or short(sel, takes) != sel:
+        raise RuntimeError("Incorrect short-tail layout selector")
+    for bad in ("", sel + sel, sel.replace("int n", "long n"), sel.replace("return", "#if 0\nreturn")):
+        reject(short, bad, takes)
+
+    isolate = q["gg_kv_policy"]
+    kernel = "__global__ void kv8pFillK(int n) {\n}\n"
+    proto = "void kv8pPadFill(uint8_t* buf, int n, int T)"
+    wrapper = "inline " + proto + " {\n  kv8pFillK<<<1, 1>>>(n);\n}\n"
+    body = kernel + wrapper
+    if isolate("old") != "old" or isolate("pre\n" + body + "post") != "pre\n" + proto + ";\npost":
+        raise RuntimeError("Unexpected shared padding helper in launcher")
+    for bad in (kernel, wrapper, body + body, body.replace("int T", "long T"),
+                body + "__global__ void extra() {}", body + "other<<<1, 1>>>();"):
+        reject(isolate, bad)
+
     helper = q["flash_selector_decl"]
     for route, name, args in (
         ("flash8", "flQ8Slots2", "int n, int lastKeys"),

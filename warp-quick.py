@@ -3518,6 +3518,30 @@ def gg_state(driver, base):
     require(symbols <= uses and symbols <= shared, "Missing shared GG job state or unsupported storage model")
 
 
+def gg_kv_policy(policy):
+    """Leave the optional padding kernel and its wrapper in the original host object."""
+    if "kv8pFillK" in policy or "kv8pPadFill" in policy:
+        kernel = "__global__ void kv8pFillK("
+        wrapper = "inline void kv8pPadFill(uint8_t* buf, int n, int T)"
+        require(policy.count(kernel) == policy.count(wrapper) == 1, "Unknown KV padding helper")
+        policy = policy.replace(block(policy, kernel, "\n}"), "")
+        policy = policy.replace(block(policy, wrapper, "\n}"), wrapper.removeprefix("inline ") + ";\n")
+    require("__global__" not in policy and "<<<" not in policy, "Unexpected kernel in GG host policy")
+    return policy
+
+
+def gg_short16_selector(fl, takes):
+    """Keep the original short-tail selector ahead of its first host use."""
+    if "short16To4x3(" not in takes:
+        return ""
+    start = "inline bool short16To4x3(int n)"
+    require(fl.count(start) == 1, "Unknown short 16-bit layout rule")
+    selector = block(fl, start, "\n}")
+    require(selector.count("{") == selector.count("}") == 1 and "#" not in selector,
+            "Unsupported short 16-bit layout rule")
+    return selector
+
+
 def gg_expand(files, old_signature=""):
     """Build a strong replacement for the fused grid output/input host routine."""
     s = get(files, "goutggin90")
@@ -3575,7 +3599,8 @@ bool fp8TriHopper();
 extern LF_TLS int V8T_L, V8T_T, BLK32K_L, BLK32K_T;
 extern LF_TLS bool V8T_ONLY, V8T_BIAST, BLK32K_ONLY, Q_COMPACT;
 """
-    host += part(c, "inline int compactQEnv(", "inline uint8_t* v8tScratch(")
+    policy = part(c, "inline int compactQEnv(", "inline uint8_t* v8tScratch(")
+    host += gg_kv_policy(policy)
     if "fl90::Q_PACKED" in s:
         require(c.count("inline LF_TLS bool Q_PACKED = false;") == 1, "Unknown packed query state")
         require(c.count("inline bool qPackedOn(int n)") == 1, "Unknown packed query policy")
@@ -3591,6 +3616,7 @@ extern LF_TLS bool V8T_ONLY, V8T_BIAST, BLK32K_ONLY, Q_COMPACT;
         if "blk32kRhAuto(" in takes:
             require(fl.count("inline bool blk32kRhAuto(int n)") == 1, "Unknown 32 KiB head ordering")
             host += block(fl, "inline bool blk32kRhAuto(int n)", "\n}")
+        host += gg_short16_selector(fl, takes)
         host += takes
     host += decl(c,"inline uint8_t* v8tScratch(")+"}\n"
     # Match the trunk rounding and per-site dispatchers in the pinned main object.
