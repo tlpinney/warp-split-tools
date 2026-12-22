@@ -377,6 +377,25 @@ def block(s, st, end="\n};"):
     return s[a : s.index(end, a) + len(end)] + "\n"
 
 
+def trunk_launchers(c):
+    """Reuse the split's runtime policy. Keep the old launcher on pre-C221 sources."""
+    start = "template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch"
+    src = "int trunkPdlMask();\n" + block(c, start + "(", "\n}")
+    if "trunkPdlLaunchMask(" in c:
+        require(c.count(start + "Mask(") == 1 and c.count("inline int trunkPdlMask(bool mode8, int n)") == 1,
+                "Unrecognized masked trunk launch, use a matching full split")
+        src += "int trunkPdlMask(bool, int);\n" + block(c, start + "Mask(", "\n}")
+    return src
+
+
+def flash_kernel_call(s, mode8):
+    """Match only the direct bit-3 call using this dispatcher's precision and length."""
+    if "trunkPdlLaunchMask" not in s:
+        return r"trunkPdlLaunch<3>\(kernel, "
+    mode = "true" if mode8 else "false"
+    return r"trunkPdlLaunchMask<3>\(trunkPdlMask\(" + mode + r", ps\.n\), kernel, "
+
+
 def flash8_addition(s):
     """Recognize the optional 512-thread 4x3 kernel between the 4x4 body and its selector."""
     k = "streamRows8_4x3bsK"
@@ -400,7 +419,7 @@ def flash8_addition(s):
     require("AF3_BS83" not in stripped.replace(selector, ""), "BS83 switch used outside flash8")
     require(k + "<" in selector and "__launch_bounds__(512, 1)" in s[a:d], "Missing BS83 entry")
     require(bool(guard) == ("#if AF3_BS83" in selector), "Inconsistent BS83 default")
-    require(re.search(r"auto kernel = streamRows8_4x3bsK<[^;\n]+>;\s+static LF_TLS bool ready = false;[^\n]*\n[^\n]*\n\s*trunkPdlLaunch<3>\(kernel, [^\n;]*?, dim3\(512\), \w+, ps\);", selector),
+    require(re.search(r"auto kernel = streamRows8_4x3bsK<[^;\n]+>;\s+static LF_TLS bool ready = false;[^\n]*\n[^\n]*\n\s*" + flash_kernel_call(selector, True) + r"[^\n;]*?, dim3\(512\), \w+, ps\);", selector),
             "Check BS83 thread count")
     return stripped, guard + s[a:d].rstrip() + ";\n", guard, [k]
 
@@ -2267,9 +2286,7 @@ def flash_expand(files, route):
         src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
-    src += "int trunkPdlMask();\n" + block(
-        c, "template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch", "\n}"
-    )
+    src += trunk_launchers(c)
     src += (
         "\nnamespace fl90 {\n"
         + block(s, "constexpr int BQ =", ";")
@@ -3285,13 +3302,12 @@ def tin_extract(files):
 #include <mutex>
 #include <unistd.h>
 extern std::vector<std::function<void()>> FORGET_HOOKS;
-int trunkPdlMask();
 size_t smemLimit();
 """
     )
     host += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     host += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
-    host += block(c, "template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch", "\n}")
+    host += trunk_launchers(c)
     host += block(c, "inline bool fitsSmem(", "\n") + block(
         c, "template <class K> void smemAttrNamed(", "\n}"
     )
@@ -3460,12 +3476,11 @@ def tin90_expand(files):
 #include <mutex>
 size_t smemLimit();
 extern std::vector<std::function<void()>> FORGET_HOOKS;
-int trunkPdlMask();
 int h90TriMin();
 """
     host+=block(c,"#ifndef LF_TLS","#endif")+block(c,"#define CK(","while (0)")
     host+=block(c,"template <class... KA, class... A>\ninline void pdlLaunch","\n}")
-    host+=block(c,"template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch","\n}")
+    host += trunk_launchers(c)
     host+=block(c,"inline bool fitsSmem(","\n")
     host+=block(c,"template <class K> void smemAttrNamed(","\n}")
     if "inline bool pTrim16On(" in c: host+=decl(c,"inline bool pTrim16On(")   # (C172 run16 gate, common.cuh; older sources have none)
@@ -3577,7 +3592,6 @@ def gg_expand(files, old_signature=""):
 #include <functional>
 #include <unistd.h>
 extern std::vector<std::function<void()>> FORGET_HOOKS;
-int trunkPdlMask();
 size_t smemLimit();
 bool fp8TriHopper();
 """
@@ -3585,7 +3599,7 @@ bool fp8TriHopper();
         host += level2_guard(c)
     host += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     host += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
-    host += block(c, "template <int BIT, class... KA, class... A>\ninline void trunkPdlLaunch", "\n}")
+    host += trunk_launchers(c)
     host += block(c, "inline bool fitsSmem(", "\n") + block(c, "template <class K> void smemAttrNamed(", "\n}")
     host += "namespace ptc {\n"+decl(get(files, "pair_tc5"), "inline const half* kMajor(")+"}\n"
     host += "namespace tc5a {\n"+decl(tf, "inline CUtensorMap map3(")+decl(tf, "inline CUtensorMap map4(")+"}\n"
@@ -3949,7 +3963,7 @@ def flash_bound_change(base, inp, route):
             "Only a 512/640 launch bound can change in a flash declaration")
     # Require the known direct launch form. Other launch sites need a normal build.
     launcher = block(current, "template <int LAST>\ninline void " + fun + "(", "\n}")
-    calls = re.findall(r"(?m)^[ \t]*trunkPdlLaunch<3>\(kernel, [^\n;]*?, dim3\((\d+)\), \w+, ps\);[ \t]*$", launcher)
+    calls = re.findall(r"(?m)^[ \t]*" + flash_kernel_call(launcher, route.startswith("flash8")) + r"[^\n;]*?, dim3\((\d+)\), \w+, ps\);[ \t]*$", launcher)
     require(calls and set(calls) == {t[1]} and len(calls) == launcher.count("trunkPdlLaunch")
             == launcher.count("auto kernel = " + k + "<") == launcher.count(k + "<"),
             "Each flash launcher must use the declared block size")

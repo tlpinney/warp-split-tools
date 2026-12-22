@@ -36,6 +36,33 @@ The example writes `$cache/cf-af3-dispatch`. It does not execute it. The first l
 
 The `gg` check used `goutgGin90K<true,true,gout90::ParamsGGE,true,true,false,true,true,3,false,true>`. The `tok3` check used `tok90R3OneWaveK<true,tk90::R2TailParams,true,7,0,false>`. The latter inherits the separate 400-token kernel from the base. Editing that non-template kernel requires a fresh build. The relinker now checks the constant bank by name and recognizes the newer packed-query, bias-hint and paired-head launchers. A successful link establishes build compatibility only. Check outputs, hardware counters and warm timing on your own GPU.
 
+### Rebuild C221 attention and projection kernels
+
+[WARP C221](https://github.com/sokrypton/colabfold-cuda/commit/e6bf0789875863e09d895198cc5bb3235bc29f23) chooses programmatic dependent launch by precision and length. Use this version of `warp-quick.py` with a complete C221 split. The helper extracts the matching launcher from the source and links the length-aware mask from that split. Older checkouts keep their original launcher. Rebuild the full split after changing the mask policy in the shared header.
+
+Run one example with the arguments defined above. List the names on your own build before choosing a variant.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash16 --new-only --list
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash16 --verify --sass \
+  --focus 'streamRows16_4x4K<48,true,24,false,false,true,false>'
+```
+
+I checked eight separate rebuilds on Linux x86-64 with CUDA 13.0 and GNU gold. Each used a cached host object from the listing, compiled one device specialization and checked the link and machine code. Times include process startup. This check measured no GPU execution. Each row has one timing.
+
+| Dispatcher | Listed | Seconds | Example specialization |
+|---|---:|---:|---|
+| `flash16` | 82 | 8.46 | `streamRows16_4x4K<48,true,24,false,false,true,false>` |
+| `flash8` | 95 | 9.27 | `streamRows8_4x4K<48,true,24,false,true,true,true,2>` |
+| `gg` | 53 | 8.89 | `goutgGin90K<true,true,gout90::ParamsGGE,true,true,false,true,true,3,false,true,false>` |
+| `flash16x2` | 128 | 5.37 | `streamRows16_4x2K<48,true,24,false,true>` |
+| `flash16x3` | 32 | 6.50 | `streamRows16_4x3K<48,true,24>` |
+| `flash8x3` | 32 | 6.89 | `streamRows8_4x3K<48,true,24>` |
+| `flashd16` | 24 | 7.01 | `streamRows16_D16_4x4K<48,27>` |
+| `tin` | 34 | 8.25 | `tin90K<false,2,tin90::EdgeParams,false,3,false,false,false,true,false,false,false,false,false>` |
+
+A list confirms which functions the launcher references. Check the actual dispatch on your workload before reporting speed. A focused rebuild changes only the selected instances.
+
 ### Rebuild both C216 attention orientations
 
 [DANIAL](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7955398522) found that the C216 launcher listed both 8-bit orientations even though compiling either one failed with an undefined `HintTag`. The current helper includes the small declaration when the kernel uses it. Earlier revisions that have no tag keep their original code.
