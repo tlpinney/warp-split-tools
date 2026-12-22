@@ -36,6 +36,21 @@ The example writes `$cache/cf-af3-dispatch`. It does not execute it. The first l
 
 The `gg` check used `goutgGin90K<true,true,gout90::ParamsGGE,true,true,false,true,true,3,false,true>`. The `tok3` check used `tok90R3OneWaveK<true,tk90::R2TailParams,true,7,0,false>`. The latter inherits the separate 400-token kernel from the base. Editing that non-template kernel requires a fresh build. The relinker now checks the constant bank by name and recognizes the newer packed-query, bias-hint and paired-head launchers. A successful link establishes build compatibility only. Check outputs, hardware counters and warm timing on your own GPU.
 
+### Rebuild both C216 attention orientations
+
+[DANIAL](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7955398522) found that the C216 launcher listed both 8-bit orientations even though compiling either one failed with an undefined `HintTag`. The current helper includes the small declaration when the kernel uses it. Earlier revisions that have no tag keep their original code.
+
+For [C216](https://github.com/sokrypton/colabfold-cuda/commit/b552b86ad0545bbe79efca1939212376aa5628c2), use the same `args` array above. The two orientations run in the same prediction. For a common change, select both in a single link.
+
+```bash
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash8 --new-only --list
+python3 -B warp-quick.py "${args[@]}" --dispatcher flash8 --new-only --verify --sass \
+  --focus 'streamRows8_4x4K<64,true,26,false,true,true,false>' \
+  --focus 'streamRows8_4x4K<64,true,26,false,true,true,true>'
+```
+
+Check the output for two selected specializations. On CUDA 13.0 each single-orientation rebuild and link took about six seconds after listing. Both used 96 registers. These times measure compilation and linking only.
+
 ### Relink a short attention kernel
 
 Use `--flashk` for body edits to a short `flash90K` specialization in the main split object. The CUDA grid, launch code, template parameters, shared memory size and `Params` layout must stay fixed. This example starts from the same C209 split, uses a fresh cache and targets the 400-token, 16-bit level 2 occupancy check and kernel. Run it from the tools directory.

@@ -418,6 +418,11 @@ def flash_body_switches(s, k):
     body = kernel(s, k)
     prefix = s[:span(s, k)[0]]
     out = ""
+    if k == "streamRows8_4x4K" and re.search(r"\bHintTag\s*<", body):
+        # C216's two bias-hint paths share a tag defined before the kernel template.
+        tags = re.findall(r"(?m)^[ \t]*template <bool V> struct HintTag \{ static constexpr bool value = V; \};[ \t]*$", prefix)
+        require(len(tags) == 1, "Expected one HintTag declaration before " + k)
+        out += tags[0] + "\n"
     for key in keys:
         if not re.search(r"\b" + key + r"\b", body):
             continue

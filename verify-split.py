@@ -12,6 +12,28 @@ here = Path(__file__).resolve().parent
 script = here / "warp-split.py"
 
 
+def check_flash_tags():
+    """Exercise the declaration dependency without needing a model checkout."""
+    quick = here / "warp-quick.py"
+    if not quick.is_file():
+        return
+    extract = runpy.run_path(str(quick))["flash_body_switches"]
+    name = "streamRows8_4x4K"
+    tag = "template <bool V> struct HintTag { static constexpr bool value = V; };\n"
+    body = "\ntemplate <int N>\n__global__ void " + name + "(int i) {\n  feed(HintTag<true>{});\n}\n"
+    if extract(tag + body, name) != tag or extract(body.replace("HintTag<true>{}", "i"), name):
+        raise RuntimeError("The flash slice did not preserve the expected tag dependencies")
+    for decl in ("", tag + tag, tag.replace("= V;", "= !V;")):
+        try:
+            extract(decl + body, name)
+        except ValueError as exc:
+            if "HintTag" in str(exc):
+                continue
+            raise
+        raise RuntimeError("An unrecognized flash hint declaration passed the check")
+    print("Flash slice checks passed")
+
+
 def check_registration_tail(base, tmp):
     """Truncate a private copy around a device-global kernel and compare the assignments."""
     v = runpy.run_path(str(script))
@@ -64,6 +86,7 @@ def call(*args, expected=True):
 
 
 def test():
+    check_flash_tags()
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
         src = tmp / "input"
