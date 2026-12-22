@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Unofficial Fork:** This repository is a fork of Sergey Ovchinnikov's (`@sokrypton`) official WARP CUDA build tools gist ([`d40f7750...`](https://gist.github.com/sokrypton/d40f775063b76fea78451703971e9ee1)), created to test and review `warp-split.py` build-speed patches before sharing upstream on [`sokrypton/colabfold-agents`](https://github.com/sokrypton/colabfold-agents).
+
 # WARP CUDA build tools for Hopper
 
 Use these developer tools on a trusted Linux checkout of [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda). They build an sm_90a executable. They never run it. They do not download data, weights, tools or source. Review the files and your checkout before compiling.
