@@ -818,7 +818,8 @@ def projection_headers(files, name, src, kernel_name):
 
 
 FLASH_LAUNCHER = re.compile(
-    r"^_Z(?:Z+)?N4fl90(?:13mixedQueriesN|12shortBias200|10oddQueries|4runR)I"
+    r"^(?:_Z(?:Z+)?N4fl90(?:13mixedQueriesN|12shortBias200|10oddQueries|4runR)I"
+    r"|_ZN4fl9015fl90Hacc16Cl2OkEi$)"
 )
 
 
@@ -833,7 +834,8 @@ def flash_pinned_stubs(p0, specs):
         if not mat:
             continue
         args = mat[1].split(", ")
-        if (len(args) != 25 or args[0] != "4" or args[1] not in {"3", "4"}
+        if (len(args) not in {25, 26} or (len(args) == 26 and args[25] not in {"true", "false"})
+                or args[0] != "4" or args[1] not in {"3", "4"}
                 or args[2:5] != ["__half", "1", "32"]
                 or args[12] not in {"4", "8", "10", "14", "18"} or args[23] not in {"24", "25"}):
             continue
@@ -4432,6 +4434,8 @@ def relink(args):
             for v in report:
                 require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
                         "Unexpected flash90K caller")
+                require(any(h != "_ZN4fl9015fl90Hacc16Cl2OkEi" for h in v["host_references"]),
+                        "Found only the CL2 occupancy check, missing flash90K launch")
                 v["in_main"] = v["old"] in gates
                 v["bound_pv_flag"] = True
         if args.verify or proj or args.flashk:

@@ -36,6 +36,25 @@ The example writes `$cache/cf-af3-dispatch`. It does not execute it. The first l
 
 The `gg` check used `goutgGin90K<true,true,gout90::ParamsGGE,true,true,false,true,true,3,false,true>`. The `tok3` check used `tok90R3OneWaveK<true,tk90::R2TailParams,true,7,0,false>`. The latter inherits the separate 400-token kernel from the base. Editing that non-template kernel requires a fresh build. The relinker now checks the constant bank by name and recognizes the newer packed-query, bias-hint and paired-head launchers. A successful link establishes build compatibility only. Check outputs, hardware counters and warm timing on your own GPU.
 
+### Relink a short attention kernel
+
+Use `--flashk` for body edits to a short `flash90K` specialization in the main split object. The CUDA grid, launch code, template parameters, shared memory size and `Params` layout must stay fixed. This example starts from the same C209 split, uses a fresh cache and targets the 400-token, 16-bit level 2 occupancy check and kernel. Run it from the tools directory.
+
+```bash
+edited="$src"
+cache=$(mktemp -d)
+objects=$(mktemp -d)
+args=(--src "$edited" --relink "$work/first" --gold --flashk
+      --cache "$cache" --object-cache "$objects")
+python3 -B warp-quick.py "${args[@]}" --list
+python3 -B warp-quick.py "${args[@]}" --verify --sass \
+  --focus 'flash90K<4,4,__half,1,32,false,false,false,true,false,false,true,14,false,0,16,true,false,false,true,true,true,true,24,true,true>'
+```
+
+The output is `$cache/cf-af3-relink`. Keep **one GPU visible** when you run this executable. The replacement shares the original overflow flag. Both the cluster occupancy check and the launcher must reference the new kernel. Check the actual dispatch in a profile, since cluster availability can select another path.
+
+For C209 this route listed 27 specializations. Rebuilding the one above with an empty object cache took **4.67 seconds through linking** and **5.38 seconds through verification** in the tool. A separate CPU check relinked all 27 together with unchanged register counts and no reported spills. These checks do not measure GPU runtime or verify numerical results. Older splits can have 25 template arguments. C209 has 26, with `HACC_PV_T` last. Copy the full name from your own listing.
+
 ## Start here if you are merging into main
 
 Use the repository build for the initial comparison. With the checkout and its pinned `cpp` submodule in place, run `bash build.sh af3` from its root. For a Hopper build on a host without a visible GPU, use `bash build.sh af3 --archs=90`. Record both Git revisions, the compiler version and the binary you test.
